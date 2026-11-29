@@ -20,14 +20,15 @@ const managedFiles = ["AGENTS.md", "APPEND_SYSTEM.md"];
 
 // Sources previously managed by this setup. They are removed during the
 // settings merge but are not installed again during migration.
-const legacySources = [];
+const legacySources = [
+  "git:github.com/monotykamary/pi-toggle-skills",
+];
 
 const desiredPackages = [
   "git:github.com/eggmasonvalue/pi-setup",
   "git:github.com/eggmasonvalue/pi-subagent",
   "git:github.com/eggmasonvalue/pi-system-prompt-viewer",
   "git:github.com/trefeon/pi-freeflow",
-  "git:github.com/monotykamary/pi-toggle-skills",
   "npm:agent-browser",
   {
     source: "git:github.com/vercel-labs/skills",
