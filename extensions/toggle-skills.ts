@@ -208,12 +208,8 @@ function formatStatus(skills: readonly DiscoveredSkill[]): string {
 }
 
 async function applyAndReload(ctx: ExtensionCommandContext, message: string): Promise<void> {
-	try {
-		await ctx.reload();
-		ctx.ui.notify(`${message} Reloaded.`, "info");
-	} catch {
-		ctx.ui.notify(`${message} Run /reload to apply.`, "info");
-	}
+	ctx.ui.notify(`${message} Reloading...`, "info");
+	await ctx.reload();
 }
 
 async function openPicker(ctx: ExtensionCommandContext, skills: DiscoveredSkill[]): Promise<void> {
