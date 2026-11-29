@@ -45,7 +45,6 @@ On Windows, creating the managed `AGENTS.md` and `APPEND_SYSTEM.md` file symlink
 - `git:github.com/eggmasonvalue/pi-subagent`
 - `git:github.com/eggmasonvalue/pi-system-prompt-viewer`
 - `git:github.com/trefeon/pi-freeflow`
-- `git:github.com/monotykamary/pi-toggle-skills`
 - `npm:agent-browser`
 - `git:github.com/vercel-labs/skills` (only `skills/find-skills`)
 - `git:github.com/anthropics/skills` (only `skills/skill-creator`)
@@ -79,6 +78,7 @@ agent-browser --version
 | [`tavily-web.ts`](extensions/tavily-web.ts) | `search_web` and `extract_web` tools backed by Tavily | Requires `TAVILY_API_KEY` |
 | [`cache-ttl-timer.ts`](extensions/cache-ttl-timer.ts) | Right-aligned `belowEditor` prompt-cache status & expiry bell, aware of Pi's `cacheWarming` | Uses `model.promptCache` TTL |
 | [`session-context.ts`](extensions/session-context.ts) | Injects one-time visible date/OS/shell/git line-ending context on fresh sessions | Toggle via `/session-context` (picker) or `/session-context on\|off\|status` |
+| [`toggle-skills.ts`](extensions/toggle-skills.ts) | `/toggle-skills` searchable picker & subcommands (`list`, `enable`, `disable`) to flip `disable-model-invocation` on any Pi-loaded skill and auto-reload | Covers `settings.json` packages/skills, standard dirs, and CLI/extension skills |
 | [`vibe-spinner.ts`](extensions/vibe-spinner.ts) | Custom working messages and mode-themed spinner glyphs (`motorsport`, `basketball`, `other-sports`, `stocks`, `mixed`) | Switch via `/vibe-spinner` (picker) or `/vibe-spinner <mode>` |
 | [`notify.ts`](extensions/notify.ts) | Rings terminal BEL (`\x07`) on `agent_settled` | Exports `ringBell` |
 | [`logo.ts`](extensions/logo.ts) | Rotating-pastel candle startup header, adapts to light/dark themes | State in `<agentDir>/logo-state.json` |
@@ -108,9 +108,6 @@ pi-work() {
 
   [[ -f "$agent/git/github.com/trefeon/pi-freeflow/extensions/index.ts" ]] &&
     args+=(--extension "$agent/git/github.com/trefeon/pi-freeflow/extensions/index.ts")
-
-  [[ -f "$agent/git/github.com/monotykamary/pi-toggle-skills/toggle-skills.ts" ]] &&
-    args+=(--extension "$agent/git/github.com/monotykamary/pi-toggle-skills/toggle-skills.ts")
 
   # Re-enable work-repository skills only.
   [[ -d "$root/.agents/skills" ]] && args+=(--skill "$root/.agents/skills")
