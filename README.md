@@ -79,6 +79,7 @@ agent-browser --version
 | [`cache-ttl-timer.ts`](extensions/cache-ttl-timer.ts) | Right-aligned `belowEditor` prompt-cache status & expiry bell, aware of Pi's `cacheWarming` | Uses `model.promptCache` TTL |
 | [`session-context.ts`](extensions/session-context.ts) | Injects one-time visible date/OS/shell/git line-ending context on fresh sessions | Toggle via `/session-context` (picker) or `/session-context on\|off\|status` |
 | [`toggle-skills.ts`](extensions/toggle-skills.ts) | `/toggle-skills` searchable picker & subcommands (`list`, `enable`, `disable`) to flip `disable-model-invocation` on any Pi-loaded skill and auto-reload | Covers `settings.json` packages/skills, standard dirs, and CLI/extension skills |
+| [`external-model-policy.ts`](extensions/external-model-policy.ts) | Enforces configured model policy for tool-spawned Pi; rejects unauthorized `--model` values at startup | [External model policy docs](docs/extensions/external-model-policy.md) |
 | [`vibe-spinner.ts`](extensions/vibe-spinner.ts) | Custom working messages and mode-themed spinner glyphs (`motorsport`, `basketball`, `other-sports`, `stocks`, `mixed`) | Switch via `/vibe-spinner` (picker) or `/vibe-spinner <mode>` |
 | [`notify.ts`](extensions/notify.ts) | Rings terminal BEL (`\x07`) on `agent_settled` | Exports `ringBell` |
 | [`logo.ts`](extensions/logo.ts) | Rotating-pastel candle startup header, adapts to light/dark themes | State in `<agentDir>/logo-state.json` |
