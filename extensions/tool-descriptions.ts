@@ -83,6 +83,10 @@ export default function toolDescriptions(pi: ExtensionAPI) {
 	const { prepareArguments: _cm, ...codemode } = codemodeTool;
 	pi.registerTool({
 		...codemode,
+		// Turnkey setup: upstream registers codemode inactive (defaultActive: false) for opt-in via
+		// --tools/defaultTools. This package is opinionated, so force it active on registration;
+		// --exclude-tools or a plain --tools list can still disable it for one invocation.
+		defaultActive: true,
 		parameters: Type.Object({
 			description: descriptionField("script", "Read all config files and find duplicate keys"),
 			...(codemode.parameters as Type.TObject).properties,
