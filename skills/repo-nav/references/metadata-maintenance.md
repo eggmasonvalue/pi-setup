@@ -15,6 +15,12 @@ Use a **dense description and thin topics**:
 - Prefer existing vocabulary over inventing synonyms.
 - Use topics for coarse retrieval facets, not every feature or implementation
   detail.
+- Coarse **role topics** are allowed retrieval facets: use the closed
+  vocabulary listed under Discovery in `SKILL.md` where a repo has that
+  role, with one canonical spelling per role (singular, never synonyms).
+  Plain apps need no generic role topic. A distribution or import name
+  may differ from the repository name; read both from the manifest
+  instead of assuming they match.
 - Do not add language, framework, integration, or lifecycle topics merely
   because they appear in the repository.
 - Do not repeat the description mechanically in the topics.
@@ -48,7 +54,10 @@ GitHub's native archived flag is authoritative for archival state. Do not use
    and archived state. If `fork` is true, verify it has owner commits or
    intentional curation before editing metadata.
 3. Inspect only the cheapest local evidence needed: the README introduction,
-   top-level structure, and relevant manifest or context file.
+   top-level structure, and relevant manifest or context file. Compare
+   the current description against the README first paragraph and the
+   manifest description; flag any mismatch instead of trusting the
+   description to rule the repo in or out.
 4. Aggregate the account's existing topic vocabulary and usage counts before
    choosing new topics.
 5. Write a description that can rule the repository in or out without opening
