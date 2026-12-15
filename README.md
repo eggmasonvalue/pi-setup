@@ -84,6 +84,13 @@ agent-browser --version
 | [`notify.ts`](extensions/notify.ts) | Rings terminal BEL (`\x07`) on `agent_settled` | Exports `ringBell` |
 | [`logo.ts`](extensions/logo.ts) | Rotating-pastel candle startup header, adapts to light/dark themes | State in `<agentDir>/logo-state.json` |
 
+## Skills
+
+| Skill | What it does | Docs / Notes |
+|---|---|---|
+| [`repo-atlas`](skills/repo-atlas/SKILL.md) | Progressive-disclosure discovery and querying across the user's GitHub repository constellation using live GitHub metadata (topics, descriptions, forks) via `gh` | Model-invocable |
+| [`bootstrap-docs`](skills/bootstrap-docs/SKILL.md) | Bootstraps or migrates a repository to the standard agent-maintained docs layout (`AGENTS.md`, `context/`, `README.md`) | Manual invocation (`disable-model-invocation: true`) |
+
 ## Optional: quickly creating a Pi subset
 
 A subset is a convenient way to give a particular kind of session a deliberately smaller resource set. The example below is a work subset: it allows only skills from the current repository, keeps a few explicitly chosen utility extensions, and disables web search (`tavily-web.ts`) and the file-based todo/issue tracker (`todos.ts`). Copy it into `~/.bashrc`, then change the allowlist and exclusions to create another subset quickly:
