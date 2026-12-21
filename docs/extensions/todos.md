@@ -2,11 +2,11 @@
 
 File-based, multi-session-safe task manager exposed both as an LLM tool (`todo`) and an interactive TUI browser (`/todos`).
 
-Implemented in [`extensions/todos.ts`](../../extensions/todos.ts).
+Implemented in [`extensions/todos.ts`](../../extensions/todos.ts) for Pi and [`.opencode/plugins/todos/index.ts`](../../.opencode/plugins/todos/index.ts) for OpenCode. Both hosts share the same on-disk directory and file format, so a todo created in Pi is visible and editable in OpenCode and vice versa.
 
 ## Storage format
 
-Todos live under `<CONFIG_DIR_NAME>/todos` (default `.pi/todos`), overridable via the `PI_TODO_PATH` environment variable (resolved relative to `cwd` if relative).
+Todos live under `<CONFIG_DIR_NAME>/todos` (default `.pi/todos`), overridable via the `PI_TODO_PATH` environment variable (resolved relative to `cwd` if relative). The OpenCode plugin uses the same default directory and resolves its own override first: plugin option `todoPath`, then `OPENCODE_TODO_PATH`, then `PI_TODO_PATH` (still honoured, so existing Pi overrides apply), then `<project>/.pi/todos`.
 
 Each todo is a standalone `<hex8>.md` file consisting of a JSON front-matter object followed by an optional markdown body:
 
@@ -61,3 +61,26 @@ Opens a searchable list of all todos with fuzzy multi-token filtering across ID,
 | `Esc` | Close |
 
 In non-TUI modes, `/todos` prints the formatted list without opening the custom UI.
+
+## OpenCode plugin
+
+OpenCode loads [`.opencode/plugins/todos/index.ts`](../../.opencode/plugins/todos/index.ts) automatically when it runs in this repository, or globally when the directory is linked into `~/.config/opencode/plugins/todos` (the bootstrap does this when `~/.config/opencode` exists, honouring `XDG_CONFIG_HOME`). It can also be referenced from `plugins` in `opencode.json(c)` or configured with the object form to override the todo directory:
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "/absolute/path/to/pi-setup/.opencode/plugins/todos",
+      "options": { "todoPath": ".pi/todos" }
+    }
+  ]
+}
+```
+
+OpenCode parity:
+
+- Registers the same `todo` tool with the same actions, parameters, validation errors, JSON responses, `TODO-<hex>` id format, claim/release semantics, subtask `parent_id` links, and garbage collection on load.
+- `/todos [query]` exists as a command, but it submits a prompt asking the model to list todos through the tool instead of opening Pi's interactive TUI browser (the TUI browser, copy actions, and `work`/`refine` editor prefills are Pi-only).
+- Locking uses the same `<id>.lock` files. One difference: OpenCode server tool calls have no interactive confirmation, so a stale lock older than 30 minutes is stolen automatically rather than prompting.
+- Keep the storage/parser/serializer logic in `extensions/todos.ts` and `.opencode/plugins/todos/index.ts` in sync when changing the file format.
+
