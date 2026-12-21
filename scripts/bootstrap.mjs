@@ -17,6 +17,7 @@ const npmDir = join(agentDir, "npm");
 const npmPackageJsonPath = join(npmDir, "package.json");
 const npmBin = join(npmDir, "node_modules", ".bin");
 const managedFiles = ["AGENTS.md", "APPEND_SYSTEM.md"];
+const openCodeConfigDir = resolve(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "opencode");
 
 // Sources previously managed by this setup. They are removed during the
 // settings merge but are not installed again during migration.
@@ -155,6 +156,49 @@ function linkManagedFile(name) {
   }
 }
 
+function linkOpenCodeTodoPlugin() {
+  const source = join(
+    agentDir,
+    "git",
+    "github.com",
+    "eggmasonvalue",
+    "pi-setup",
+    ".opencode",
+    "plugins",
+    "todos",
+  );
+  if (!existsSync(openCodeConfigDir)) {
+    console.log(`OpenCode not configured (${openCodeConfigDir}); skipping OpenCode todo plugin link.`);
+    return;
+  }
+  if (!existsSync(source)) {
+    console.warn(`OpenCode todo plugin source not found yet: ${source}`);
+    return;
+  }
+
+  const target = join(openCodeConfigDir, "plugins", "todos");
+  mkdirSync(join(openCodeConfigDir, "plugins"), { recursive: true });
+  let existing;
+  try {
+    existing = lstatSync(target);
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  if (existing) {
+    if (!existing.isSymbolicLink()) {
+      console.warn(`Not replacing non-link OpenCode plugin: ${target}`);
+      return;
+    }
+    rmSync(target, { recursive: true, force: true });
+  }
+  try {
+    symlinkSync(source, target, process.platform === "win32" ? "junction" : "dir");
+    console.log(`Linked ${target} -> ${source}`);
+  } catch (error) {
+    throw new Error(`Could not create the OpenCode todo plugin symlink at ${target}. Original error: ${error.message}`);
+  }
+}
+
 function ensureNpmAllowScripts() {
   mkdirSync(npmDir, { recursive: true });
   let pkg = { name: "pi-extensions", private: true };
@@ -188,6 +232,7 @@ function main() {
   mkdirSync(npmBin, { recursive: true });
   for (const name of ["extensions", "skills", "prompts", "themes"]) removeOldResourceLink(name);
   for (const name of managedFiles) linkManagedFile(name);
+  linkOpenCodeTodoPlugin();
   console.log("\nPi setup bootstrap complete.");
   console.log("One-time browser setup (if not already done): agent-browser install");
   console.log("Verify from Pi: agent-browser --version");

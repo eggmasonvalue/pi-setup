@@ -35,7 +35,7 @@ From Git Bash, run:
 tmp=$(mktemp -d) && git clone --depth 1 https://github.com/eggmasonvalue/pi-setup "$tmp" && node "$tmp/scripts/bootstrap.mjs"; status=$?; rm -rf "$tmp";
 ```
 
-The bootstrap is safe to rerun. It configures `allowScripts` for `agent-browser` in Pi's npm root (`~/.pi/agent/npm/package.json`), merges only the managed package entries and Pi-managed npm `PATH` entry into `~/.pi/agent/settings.json`, seeds any missing defaults for this repo's extension settings (`vibeSpinner.mode`, `sessionContext.enabled`, `shake.thinking`) without overwriting existing values, reconciles all configured packages in one pass with `pi update --extensions`, removes old resource-directory links, and links the installed package's `AGENTS.md` and `APPEND_SYSTEM.md` into the global Pi directory, replacing existing links or files so the repository remains the single source of truth. It never modifies `auth.json`, `models.json`, provider/model settings, or UI preferences.
+The bootstrap is safe to rerun. It configures `allowScripts` for `agent-browser` in Pi's npm root (`~/.pi/agent/npm/package.json`), merges only the managed package entries and Pi-managed npm `PATH` entry into `~/.pi/agent/settings.json`, seeds any missing defaults for this repo's extension settings (`vibeSpinner.mode`, `sessionContext.enabled`, `shake.thinking`) without overwriting existing values, reconciles all configured packages in one pass with `pi update --extensions`, removes old resource-directory links, links the installed package's `AGENTS.md` and `APPEND_SYSTEM.md` into the global Pi directory, replacing existing links or files so the repository remains the single source of truth, and links the shared `todos` plugin into OpenCode's global plugins directory (`~/.config/opencode/plugins/todos`, or `$XDG_CONFIG_HOME/opencode/plugins/todos`) when OpenCode is configured. It never modifies `auth.json`, `models.json`, provider/model settings, or UI preferences.
 
 On Windows, creating the managed `AGENTS.md` and `APPEND_SYSTEM.md` file symlinks may require Developer Mode or a terminal with the `SeCreateSymbolicLinkPrivilege` privilege. The bootstrap stops with an actionable error if it cannot create either link.
 
@@ -74,6 +74,7 @@ agent-browser --version
 | [`annotate.ts`](extensions/annotate.ts) | `/annotate` (`Ctrl+Shift+A`) Markdown-formatted overlay to annotate spans + optional batch summary (`Ctrl+S` sends) | [Annotate docs](docs/extensions/annotate.md) |
 | [`btw.ts`](extensions/btw.ts) | `/btw` floating side-channel chat seeded with main conversation context, optional summary handoff | [BTW docs](docs/extensions/btw.md) |
 | [`todos.ts`](extensions/todos.ts) | File-based `todo` tool and `/todos` TUI browser with subtasks, locking, and GC | [Todos docs](docs/extensions/todos.md) |
+| [`.opencode/plugins/todos`](.opencode/plugins/todos/index.ts) | OpenCode twin of `todos.ts`: same `todo` tool, `.pi/todos` format, locking, and GC | Loaded automatically in this repo or linked globally by bootstrap; [Todos docs](docs/extensions/todos.md#opencode-plugin) |
 | [`ask-user-questions.ts`](extensions/ask-user-questions.ts) | `ask_user_questions` tool for batch-collecting answers with per-question Note fields | Model-only, sequential TUI prompt |
 | [`tavily-web.ts`](extensions/tavily-web.ts) | `search_web` and `extract_web` tools backed by Tavily | Requires `TAVILY_API_KEY` |
 | [`cache-ttl-timer.ts`](extensions/cache-ttl-timer.ts) | Right-aligned `belowEditor` prompt-cache status & expiry bell, aware of Pi's `cacheWarming` | Uses `model.promptCache` TTL |
@@ -146,4 +147,4 @@ pi update --extensions
 agent-browser --version
 ```
 
-Restarting Pi or using `/reload` loads updated resources. The setup package owns only `extensions/`, `skills/`, `themes/`, `AGENTS.md`, and `APPEND_SYSTEM.md`
+Restarting Pi or using `/reload` loads updated resources. The setup package owns only `extensions/`, `skills/`, `themes/`, `.opencode/plugins/todos/`, `AGENTS.md`, and `APPEND_SYSTEM.md`.
