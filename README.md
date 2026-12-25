@@ -43,7 +43,7 @@ On Windows, creating the managed `AGENTS.md` and `APPEND_SYSTEM.md` file symlink
 
 - `git:github.com/eggmasonvalue/pi-setup`
 - `git:github.com/eggmasonvalue/pi-subagent`
-- `git:github.com/eggmasonvalue/pi-system-prompt-viewer`
+- `git:github.com/eggmasonvalue/pi-context-inspector`
 - `git:github.com/trefeon/pi-freeflow`
 - `npm:agent-browser`
 - `git:github.com/vercel-labs/skills` (only `skills/find-skills`)
@@ -64,7 +64,7 @@ agent-browser --version
 
 `agent-browser install` is a separate one-time per-machine browser/runtime setup step. The bootstrap reports the command; run it if needed.
 
-`/system-context` comes from `git:github.com/eggmasonvalue/pi-system-prompt-viewer`.
+`/system-context` comes from `git:github.com/eggmasonvalue/pi-context-inspector`.
 
 ## Extensions
 
@@ -112,8 +112,8 @@ pi-work() {
   done
 
   # Keep selected independently-installed extensions.
-  [[ -f "$agent/git/github.com/eggmasonvalue/pi-system-prompt-viewer/extensions/system-context.ts" ]] &&
-    args+=(--extension "$agent/git/github.com/eggmasonvalue/pi-system-prompt-viewer/extensions/system-context.ts")
+  [[ -f "$agent/git/github.com/eggmasonvalue/pi-context-inspector/extensions/system-context.ts" ]] &&
+    args+=(--extension "$agent/git/github.com/eggmasonvalue/pi-context-inspector/extensions/system-context.ts")
 
   [[ -f "$agent/git/github.com/trefeon/pi-freeflow/extensions/index.ts" ]] &&
     args+=(--extension "$agent/git/github.com/trefeon/pi-freeflow/extensions/index.ts")

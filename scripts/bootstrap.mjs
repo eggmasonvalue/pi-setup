@@ -23,12 +23,13 @@ const openCodeConfigDir = resolve(process.env.XDG_CONFIG_HOME || join(homedir(),
 // settings merge but are not installed again during migration.
 const legacySources = [
   "git:github.com/monotykamary/pi-toggle-skills",
+  "git:github.com/eggmasonvalue/pi-system-prompt-viewer",
 ];
 
 const desiredPackages = [
   "git:github.com/eggmasonvalue/pi-setup",
   "git:github.com/eggmasonvalue/pi-subagent",
-  "git:github.com/eggmasonvalue/pi-system-prompt-viewer",
+  "git:github.com/eggmasonvalue/pi-context-inspector",
   "git:github.com/trefeon/pi-freeflow",
   "npm:agent-browser",
   {
