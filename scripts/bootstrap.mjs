@@ -24,25 +24,19 @@ const openCodeConfigDir = resolve(process.env.XDG_CONFIG_HOME || join(homedir(),
 const legacySources = [
   "git:github.com/monotykamary/pi-toggle-skills",
   "git:github.com/eggmasonvalue/pi-system-prompt-viewer",
+  "git:github.com/trefeon/pi-freeflow",
+  "git:github.com/vercel-labs/skills",
 ];
 
 const desiredPackages = [
   "git:github.com/eggmasonvalue/pi-setup",
   "git:github.com/eggmasonvalue/pi-subagent",
   "git:github.com/eggmasonvalue/pi-context-inspector",
-  "git:github.com/trefeon/pi-freeflow",
   "npm:agent-browser",
-  {
-    source: "git:github.com/vercel-labs/skills",
-    extensions: [],
-    skills: ["skills/find-skills"],
-    prompts: [],
-    themes: [],
-  },
   {
     source: "git:github.com/anthropics/skills",
     extensions: [],
-    skills: ["skills/skill-creator"],
+    skills: ["skills/skill-creator", "skills/mcp-builder"],
     prompts: [],
     themes: [],
   },
