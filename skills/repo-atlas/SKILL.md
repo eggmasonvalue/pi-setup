@@ -21,7 +21,8 @@ Resolve candidates from L0 fields only:
 
 - **Topics (strongest):** domain facets plus the closed role vocabulary (`shared-library`, `data-repository`, `chrome-extension`, `agent-skill`, `repository-template`).
 - **Name and description:** secondary match and disambiguation.
-- **Archived and fork status:** exclude irrelevant noise before reading anything deeper.
+- **Archived status:** archived repositories are retained for posterity; exclude them from normal discovery unless the user specifically asks about them.
+- **Fork status:** filter pure forks as described below before reading anything deeper.
 
 Compute topic and role-facet usage counts locally from the fetched inventory when doing a constellation overview, taxonomy check, or metadata audit; skip full-vocabulary aggregation for simple targeted lookups.
 
