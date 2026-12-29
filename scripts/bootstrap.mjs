@@ -32,6 +32,7 @@ const desiredPackages = [
   "git:github.com/eggmasonvalue/pi-setup",
   "git:github.com/eggmasonvalue/pi-subagent",
   "git:github.com/eggmasonvalue/pi-context-inspector",
+  "git:github.com/eggmasonvalue/pi-bitter-memory",
   "npm:agent-browser",
   {
     source: "git:github.com/anthropics/skills",

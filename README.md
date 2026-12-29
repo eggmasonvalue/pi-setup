@@ -2,34 +2,35 @@
 
 Pi package containing the extensions, skills, and themes maintained in this repository. Other independently maintained extensions and skills are installed as separate top-level Pi packages.
 
+## Extensions
+
+| Extension | What it does | Docs / Notes |
+|---|---|---|
+| [`shake.ts`](extensions/shake.ts) & [`tool-descriptions.ts`](extensions/tool-descriptions.ts) | `/shake` deterministic compaction without a summarizing model; adds required `description` to `bash` and `codemode` calls | [Shake docs](docs/extensions/shake.md) |
+| [`annotate.ts`](extensions/annotate.ts) | `/annotate` (`Ctrl+Shift+A`) Markdown-formatted overlay to annotate spans + optional batch summary (`Ctrl+S` sends) | [Annotate docs](docs/extensions/annotate.md) |
+| [`btw.ts`](extensions/btw.ts) | `/btw` floating side-channel chat seeded with main conversation context, optional summary handoff | [BTW docs](docs/extensions/btw.md) |
+| [`todos.ts`](extensions/todos.ts) | File-based `todo` tool and `/todos` TUI browser with subtasks, locking, and GC | [Todos docs](docs/extensions/todos.md) |
+| [`.opencode/plugins/todos`](.opencode/plugins/todos/index.ts) | OpenCode twin of `todos.ts`: same `todo` tool, `.pi/todos` format, locking, and GC | Loaded automatically in this repo or linked globally by bootstrap; [Todos docs](docs/extensions/todos.md#opencode-plugin) |
+| [`ask-user-questions.ts`](extensions/ask-user-questions.ts) | `ask_user_questions` tool for batch-collecting answers with per-question Note fields | Model-only, sequential TUI prompt |
+| [`tavily-web.ts`](extensions/tavily-web.ts) | `search_web` and `extract_web` tools backed by Tavily | Requires `TAVILY_API_KEY` |
+| [`cache-ttl-timer.ts`](extensions/cache-ttl-timer.ts) | Right-aligned `belowEditor` prompt-cache status & expiry bell, aware of Pi's `cacheWarming` | Uses `model.promptCache` TTL |
+| [`session-context.ts`](extensions/session-context.ts) | Injects a diffed `session_context` system prompt section (day-granularity date/TZ, OS, shell, git line endings) that updates across day rollovers/resumes and survives compaction | Toggle via `/session-context` (picker) or `/session-context on\|off\|status` |
+| [`toggle-skills.ts`](extensions/toggle-skills.ts) | `/toggle-skills` searchable picker & subcommands (`list`, `enable`, `disable`) to flip `disable-model-invocation` on any Pi-loaded skill and auto-reload | Covers `settings.json` packages/skills, standard dirs, and CLI/extension skills |
+| [`external-model-policy.ts`](extensions/external-model-policy.ts) | Enforces configured model policy for tool-spawned Pi; rejects unauthorized `--model` values at startup | [External model policy docs](docs/extensions/external-model-policy.md) |
+| [`vibe-spinner.ts`](extensions/vibe-spinner.ts) | Custom working messages and mode-themed spinner glyphs (`motorsport`, `basketball`, `other-sports`, `stocks`, `mixed`) | Switch via `/vibe-spinner` (picker) or `/vibe-spinner <mode>` |
+| [`notify.ts`](extensions/notify.ts) | Rings terminal BEL (`\x07`) on `agent_settled` | Exports `ringBell` |
+| [`logo.ts`](extensions/logo.ts) | Rotating-pastel candle startup header, adapts to light/dark themes | State in `<agentDir>/logo-state.json` |
+
+## Skills
+
+| Skill | What it does | Docs / Notes |
+|---|---|---|
+| [`repo-atlas`](skills/repo-atlas/SKILL.md) | Progressive-disclosure discovery and querying across the user's GitHub repository constellation using live GitHub metadata (topics, descriptions, forks) via `gh` | Model-invocable |
+| [`bootstrap-docs`](skills/bootstrap-docs/SKILL.md) | Bootstraps or migrates a repository to the standard agent-maintained docs layout (`AGENTS.md`, `context/`, `README.md`) | Manual invocation (`disable-model-invocation: true`) |
+
 ## Bootstrap a machine
 
-Prerequisites: Git, Node.js, Pi, and (on Windows) Git Bash. The npm settings below require **npm 11.17.0 or newer**. Check first:
-
-```bash
-npm --version
-```
-
-If the version is older, upgrade npm (or install a newer Node.js release) before continuing. For example, on a Node installation that supports npm 11:
-
-```bash
-npm install --global npm@11.17.0
-```
-
-Then add the following to the user npm configuration file shown by `npm config get userconfig`:
-
-```ini
-min-release-age=7
-min-release-age-exclude[]=@earendil-works/pi-*
-```
-
-The first setting delays newly published registry packages. The trusted `@earendil-works/pi-*` namespace is exempt because Pi supplies those host packages itself. Pi passes `--legacy-peer-deps` automatically for managed npm and git package installs, so `legacy-peer-deps=true` is not needed in `.npmrc`. Keep any existing registry authentication lines in that file unchanged.
-
-`min-release-age` was added before the exclusion setting. npm 11.10.0 through 11.16.x therefore recognize `min-release-age` but warn that `min-release-age-exclude` is unknown and do not apply the exclusion. This is an npm version issue, not a Linux-specific `.npmrc` syntax issue; `min-release-age-exclude[]` is the supported repeated-value syntax in npm 11.17.0+. (On npm 12+, dependency lifecycle scripts are also blocked by default unless approved via `allowScripts`.)
-
-These are per-machine npm settings; repeat this step on every machine.
-
-From Git Bash, run:
+Run from a POSIX shell (Git Bash on Windows):
 
 ```bash
 tmp=$(mktemp -d) && git clone --depth 1 https://github.com/eggmasonvalue/pi-setup "$tmp" && node "$tmp/scripts/bootstrap.mjs"; status=$?; rm -rf "$tmp";
@@ -44,10 +45,9 @@ On Windows, creating the managed `AGENTS.md` and `APPEND_SYSTEM.md` file symlink
 - `git:github.com/eggmasonvalue/pi-setup`
 - `git:github.com/eggmasonvalue/pi-subagent`
 - `git:github.com/eggmasonvalue/pi-context-inspector`
-- `git:github.com/trefeon/pi-freeflow`
+- `git:github.com/eggmasonvalue/pi-bitter-memory` — compaction archive pointers, workspace session scent, and `deferred` codemode JSONL foraging tools (`sessions` namespace)
 - `npm:agent-browser`
-- `git:github.com/vercel-labs/skills` (only `skills/find-skills`)
-- `git:github.com/anthropics/skills` (only `skills/skill-creator`)
+- `git:github.com/anthropics/skills` (only `skills/skill-creator` and `skills/mcp-builder`)
 - `git:github.com/mattpocock/skills` (only `skills/productivity/writing-for-agents` and `skills/productivity/teach`)
 
 All sources intentionally omit versions, tags, and commit refs. Update everything with:
@@ -65,32 +65,6 @@ agent-browser --version
 `agent-browser install` is a separate one-time per-machine browser/runtime setup step. The bootstrap reports the command; run it if needed.
 
 `/system-context` comes from `git:github.com/eggmasonvalue/pi-context-inspector`.
-
-## Extensions
-
-| Extension | What it does | Docs / Notes |
-|---|---|---|
-| [`shake.ts`](extensions/shake.ts) & [`tool-descriptions.ts`](extensions/tool-descriptions.ts) | `/shake` deterministic compaction without a summarizing model; adds required `description` to `bash` and `codemode` calls | [Shake docs](docs/extensions/shake.md) |
-| [`annotate.ts`](extensions/annotate.ts) | `/annotate` (`Ctrl+Shift+A`) Markdown-formatted overlay to annotate spans + optional batch summary (`Ctrl+S` sends) | [Annotate docs](docs/extensions/annotate.md) |
-| [`btw.ts`](extensions/btw.ts) | `/btw` floating side-channel chat seeded with main conversation context, optional summary handoff | [BTW docs](docs/extensions/btw.md) |
-| [`todos.ts`](extensions/todos.ts) | File-based `todo` tool and `/todos` TUI browser with subtasks, locking, and GC | [Todos docs](docs/extensions/todos.md) |
-| [`.opencode/plugins/todos`](.opencode/plugins/todos/index.ts) | OpenCode twin of `todos.ts`: same `todo` tool, `.pi/todos` format, locking, and GC | Loaded automatically in this repo or linked globally by bootstrap; [Todos docs](docs/extensions/todos.md#opencode-plugin) |
-| [`ask-user-questions.ts`](extensions/ask-user-questions.ts) | `ask_user_questions` tool for batch-collecting answers with per-question Note fields | Model-only, sequential TUI prompt |
-| [`tavily-web.ts`](extensions/tavily-web.ts) | `search_web` and `extract_web` tools backed by Tavily | Requires `TAVILY_API_KEY` |
-| [`cache-ttl-timer.ts`](extensions/cache-ttl-timer.ts) | Right-aligned `belowEditor` prompt-cache status & expiry bell, aware of Pi's `cacheWarming` | Uses `model.promptCache` TTL |
-| [`session-context.ts`](extensions/session-context.ts) | Injects one-time visible date/OS/shell/git line-ending context on fresh sessions | Toggle via `/session-context` (picker) or `/session-context on\|off\|status` |
-| [`toggle-skills.ts`](extensions/toggle-skills.ts) | `/toggle-skills` searchable picker & subcommands (`list`, `enable`, `disable`) to flip `disable-model-invocation` on any Pi-loaded skill and auto-reload | Covers `settings.json` packages/skills, standard dirs, and CLI/extension skills |
-| [`external-model-policy.ts`](extensions/external-model-policy.ts) | Enforces configured model policy for tool-spawned Pi; rejects unauthorized `--model` values at startup | [External model policy docs](docs/extensions/external-model-policy.md) |
-| [`vibe-spinner.ts`](extensions/vibe-spinner.ts) | Custom working messages and mode-themed spinner glyphs (`motorsport`, `basketball`, `other-sports`, `stocks`, `mixed`) | Switch via `/vibe-spinner` (picker) or `/vibe-spinner <mode>` |
-| [`notify.ts`](extensions/notify.ts) | Rings terminal BEL (`\x07`) on `agent_settled` | Exports `ringBell` |
-| [`logo.ts`](extensions/logo.ts) | Rotating-pastel candle startup header, adapts to light/dark themes | State in `<agentDir>/logo-state.json` |
-
-## Skills
-
-| Skill | What it does | Docs / Notes |
-|---|---|---|
-| [`repo-atlas`](skills/repo-atlas/SKILL.md) | Progressive-disclosure discovery and querying across the user's GitHub repository constellation using live GitHub metadata (topics, descriptions, forks) via `gh` | Model-invocable |
-| [`bootstrap-docs`](skills/bootstrap-docs/SKILL.md) | Bootstraps or migrates a repository to the standard agent-maintained docs layout (`AGENTS.md`, `context/`, `README.md`) | Manual invocation (`disable-model-invocation: true`) |
 
 ## Optional: quickly creating a Pi subset
 

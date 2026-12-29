@@ -1,19 +1,15 @@
 /**
- * Injects a "session context" message (current date/time, resolved OS/shell,
- * and git line-ending config) once at the start of each fresh session, as a
- * normal visible conversation message rather than into the (cached) system prompt.
+ * Injects a "session_context" system prompt section (current calendar date +
+ * timezone, resolved OS/shell, and git line-ending config) via Pi's diffed
+ * `systemPromptOptions.sections` mechanism.
  *
- * Why not in the system prompt:
- * - Date changes daily (or per-message, if we included seconds), which would
- *   invalidate the provider's prompt cache on every request. Pi's own
- *   maintainers deliberately removed the date from the default system
- *   prompt for this reason.
- * - Injecting it as a one-time conversation message instead only appends
- *   new content; it never rewrites the cached prefix.
- *
- * Why visible (display: true):
- * - Hidden context injection is undesirable (no hidden control flow). The
- *   user should be able to see exactly what was added to the conversation.
+ * Why day-granularity in `sections` instead of a one-time conversation message:
+ * - Pi diffs `systemPromptOptions.sections` against what the model already has
+ *   and only emits a system-message patch when a section actually changes.
+ * - Keeping the date at calendar-day granularity (not seconds) keeps the
+ *   section byte-for-byte identical all day long (100% prompt-cache hit across
+ *   turns), while automatically updating on midnight rollover or when resuming
+ *   a multi-week session—and automatically surviving compaction checkpoints.
  *
  * Shell/OS detection:
  * - Uses `getShellConfig(pi.getSettings().shellPath)`, matching Pi's bash tool
@@ -23,11 +19,9 @@
  * - Reports `core.autocrlf`/`core.eol` git config and whether a
  *   `.gitattributes` file is present in `cwd`, since CRLF/LF mismatches are a
  *   recurring source of edit/diff breakage on Windows.
- *
- * Trigger:
- * - Injected at the first user-initiated agent run of a fresh session (startup
- *   or `/new` with no prior conversation messages). Not injected after `/resume`,
- *   `/reload`, or `/fork`, nor on runs initiated by extension custom messages.
+ * - Static environment lines (OS, shell, line endings) are cached per session
+ *   for the current `(cwd, shellPath)` so `before_agent_start` does not spawn
+ *   `git` on every turn.
  *
  * Configuration & toggle:
  * - Configured in `settings.json` (global or project override via `pi.getSettings()`):
@@ -111,21 +105,36 @@ function describeLineEndings(cwd: string): string {
 	].join(", ");
 }
 
-function buildContextMessage(cwd: string, customShellPath?: string): string {
-	const now = new Date();
+const SECTION_NAME = "session_context";
+
+function formatDayAndTimezone(now: Date): string {
+	const offsetMinutes = -now.getTimezoneOffset();
+	const sign = offsetMinutes >= 0 ? "+" : "-";
+	const abs = Math.abs(offsetMinutes);
+	const hh = String(Math.floor(abs / 60)).padStart(2, "0");
+	const mm = String(abs % 60).padStart(2, "0");
+	let tz: string | undefined;
+	try {
+		tz = Intl.DateTimeFormat().resolvedOptions().timeZone || undefined;
+	} catch {
+		tz = undefined;
+	}
+	const zone = tz ? `${tz}, GMT${sign}${hh}:${mm}` : `GMT${sign}${hh}:${mm}`;
+	return `${now.toDateString()} (${zone})`;
+}
+
+function buildStaticEnvLines(cwd: string, customShellPath?: string): string[] {
 	return [
-		"Session context:",
-		`- Date/time: ${now.toString()}`,
 		`- OS: ${describePlatform()}`,
 		`- Shell: ${describeShell(customShellPath)}`,
 		`- Line endings: ${describeLineEndings(cwd)}`,
-	].join("\n");
+	];
 }
 
 export default function sessionContextExtension(pi: ExtensionAPI) {
-	let injected = false;
-	let isFreshSession = false;
 	let enabledOverride: boolean | undefined;
+	let cachedEnvKey: string | undefined;
+	let cachedEnvLines: string[] | undefined;
 
 	const isEnabled = (): boolean => {
 		if (enabledOverride !== undefined) return enabledOverride;
@@ -133,9 +142,18 @@ export default function sessionContextExtension(pi: ExtensionAPI) {
 		return configured !== false;
 	};
 
+	const getEnvLines = (cwd: string, customShellPath?: string): string[] => {
+		const key = `${cwd}\0${customShellPath ?? ""}`;
+		if (cachedEnvKey !== key || !cachedEnvLines) {
+			cachedEnvKey = key;
+			cachedEnvLines = buildStaticEnvLines(cwd, customShellPath);
+		}
+		return cachedEnvLines;
+	};
+
 	pi.registerCommand("session-context", {
 		description:
-			"Toggle the one-time date/env/line-ending context message injected at session start (usage: on|off|status)",
+			"Toggle the day-granularity date/env/line-ending system prompt section (usage: on|off|status)",
 		getArgumentCompletions: (prefix: string): AutocompleteItem[] | null => {
 			const normalized = prefix.trim().toLowerCase();
 			const matches = COMMAND_OPTIONS.filter((opt) => opt.startsWith(normalized)).map((opt) => ({
@@ -175,34 +193,27 @@ export default function sessionContextExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	pi.on("session_start", (event, ctx) => {
-		injected = false;
+	pi.on("session_start", () => {
 		enabledOverride = undefined;
-		isFreshSession =
-			(event.reason === "startup" || event.reason === "new") &&
-			ctx.sessionManager
-				.getEntries()
-				.every((entry) => entry.type !== "message" && entry.type !== "custom_message");
+		cachedEnvKey = undefined;
+		cachedEnvLines = undefined;
 	});
 
 	pi.on("before_agent_start", (event, ctx) => {
-		if (injected || !isFreshSession || event.messageType !== "user") return;
-		injected = true;
-
-		if (!isEnabled()) return;
-
-		return {
-			message: {
-				customType: "session-context",
-				content: buildContextMessage(ctx.cwd, pi.getSettings().shellPath),
-				display: true,
-			},
-		};
+		if (!isEnabled()) {
+			delete event.systemPromptOptions.sections[SECTION_NAME];
+			return;
+		}
+		const lines = [
+			`- Date: ${formatDayAndTimezone(new Date())}`,
+			...getEnvLines(ctx.cwd, pi.getSettings().shellPath),
+		];
+		event.systemPromptOptions.sections[SECTION_NAME] = lines.join("\n");
 	});
 
 	pi.on("session_shutdown", () => {
-		injected = false;
-		isFreshSession = false;
 		enabledOverride = undefined;
+		cachedEnvKey = undefined;
+		cachedEnvLines = undefined;
 	});
 }
