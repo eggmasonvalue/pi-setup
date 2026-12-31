@@ -1,59 +1,50 @@
 ---
 name: repo-atlas
-description: Discover and query the user's constellation of GitHub repositories using live GitHub metadata (topics, descriptions, forks) as a progressive-disclosure registry. Use when locating which repo owns a capability, shared library, or dataset; tracing cross-repo dependencies or impact; checking CI/status across repos; or auditing and maintaining repo descriptions and topics. Do not use for routine work confined to the current local checkout.
+description: Locate repositories and ownership across the user's GitHub constellation, trace cross-repo library consumers or impact, check CI status across repos, or run constellation hygiene checks. Skip for routine work confined to the current checkout.
 ---
 
 # Repo Atlas
 
-Your personal GitHub account is the live registry for your repository constellation. Use `gh` and GitHub metadata to narrow to the smallest relevant set of repositories, read only the cheapest layer that answers the question, and stop—never detour into unrelated repos or read every README.
+Navigate the user's GitHub constellation through the bundled read-only CLI `scripts/atlas.mjs` (resolve relative to this skill's directory; requires Node.js and authenticated `gh`).
 
-## Live inventory (L0)
-
-Fetch the compact inventory in a single pass (`gh repo list` does not expose topics reliably, so query the REST API directly):
-
-```bash
-gh api --paginate \
-  'user/repos?visibility=all&affiliation=owner&per_page=100' \
-  --jq '.[] | {name, description, topics, archived, fork, pushed_at, created_at, default_branch}'
-```
-
-Resolve candidates from L0 fields only:
-
-- **Topics (strongest):** domain facets plus the closed role vocabulary (`shared-library`, `data-repository`, `chrome-extension`, `agent-skill`, `repository-template`).
-- **Name and description:** secondary match and disambiguation.
-- **Archived status:** archived repositories are retained for posterity; exclude them from normal discovery unless the user specifically asks about them.
-- **Fork status:** filter pure forks as described below before reading anything deeper.
-
-Compute topic and role-facet usage counts locally from the fetched inventory when doing a constellation overview, taxonomy check, or metadata audit; skip full-vocabulary aggregation for simple targeted lookups.
-
-Treat hand-maintained repo lists (e.g. a hub `MAP.md`) as clues to verify against `gh api` and manifests, never as the inventory.
-
-### Filtering forks
-
-GitHub's `fork` boolean conflates untouched backup mirrors with actively maintained forks. Unless the task specifically asks about backups or upstream mirrors, **skip pure forks** and **keep modified or curated forks**:
-
-- **Pure fork (skip):** `fork == true`, `topics == []`, and no owner-authored commits (`ahead_by == 0` on the default branch and no owner-authored extra branches). Fast proxy: `pushed_at <= created_at`. If `pushed_at > created_at` or extra branches exist, confirm against `parent` via `repos/{parent}/compare/{parent_default}...{owner}:{default}` or GraphQL before excluding.
-- **Modified or curated fork (keep):** any fork with owner commits (on the default branch or custom branches) or intentional owner curation (custom topics or description, such as a `reference archive`).
+The CLI maintains a disposable local cache refreshed automatically via a live delta sync—excluding archived repos and untouched upstream backup forks, auto-detecting modified forks (including feature-branch-only work), and extracting package/import aliases and manifest dependencies.
 
 ## Progressive disclosure
 
-After selecting candidates at L0, jump straight to the cheapest layer that can answer the question—there is no fixed layer-by-layer sequence—and stop as soon as you have the answer:
+Start at the narrowest command that answers the question and stop as soon as you have the answer:
 
-- **L0 — Metadata:** topics, name, description, archived/fork state.
-- **L1 — Entrypoints:** `README.md` intro and package manifests (`pyproject.toml`, `package.json`, `Cargo.toml`, `go.mod`).
-- **L2 — Docs:** `docs/` and architecture/context docs (e.g. `context/MAP.md`, `context/DECISIONS.md`) when deeper layout or tradeoff context is needed.
-- **L3 — Code and runtime:** targeted source files, git history, GitHub Actions runs and logs.
+1. **Targeted lookup (default, ~200–900 tokens):**
+   ```bash
+   node <skill-dir>/scripts/atlas.mjs find <keywords> [--type lib|data|skill|ext|fork|app] [--limit N]
+   node <skill-dir>/scripts/atlas.mjs consumers <repo-or-package> [--deep]
+   node <skill-dir>/scripts/atlas.mjs ci [repos...] [--failing]
+   ```
+   - `consumers` resolves repo, distribution, and import aliases across all active originals and modified forks from manifests; add `--deep` for live `gh search code` on original default branches (GitHub Code Search omits forks).
+   - `ci` always queries GitHub live; pass a single repo to include recent Actions runs and URLs.
 
-Task shortcuts:
+2. **Broad orientation (only when browsing widely or `find` misses):**
+   ```bash
+   node <skill-dir>/scripts/atlas.mjs map [--type ...] [--json]
+   ```
+   Add `--include-backups` or `--include-archived` only when the user specifically asks about backup forks or archived repos. Add `--fresh` to bypass the 5-minute sync TTL after recent pushes.
 
-- **Group overview:** report matching repos from L0; read introductions only where descriptions leave ambiguity.
-- **Consumers and impact:** pre-filter with `gh search code --owner <login>` (default branch only) or local checkouts, then verify dependency edges from each candidate's manifest (e.g. `dependencies` and `[tool.uv.sources]` in `pyproject.toml`, `package.json`, etc.). Map consumer → library via declared distribution and import names—never assume the distribution name matches the repository name.
-- **GitHub Actions:** list runs for in-scope repos; inspect jobs and logs only for relevant failures.
-- **Coordinated changes:** establish the full affected set and make a per-repo plan before editing.
+3. **Candidate inspection (1 call, no cloning):**
+   ```bash
+   node <skill-dir>/scripts/atlas.mjs inspect <repo>
+   ```
+   Returns full description, root tree, package aliases, recent commits (on the active custom branch for modified forks), open PRs, and a README excerpt.
 
-## Hygiene and output
+4. **Deep code / runtime:** fetch targeted files via `gh api` or clone/inspect local checkouts only when the task requires source-level work.
 
-- **Flag metadata drift:** when inspecting a selected repo, if its README or manifest contradicts its GitHub description, flag the mismatch and offer to repair it.
-- **Metadata maintenance:** when creating or repairing descriptions or topics, follow [references/metadata-maintenance.md](references/metadata-maintenance.md).
-- **No silent mutations:** never mutate repositories or metadata unless explicitly asked; show the affected set and plan before broad changes.
-- **Compact evidence:** ground findings with paths, run details, timestamps, and GitHub links. Distinguish confirmed matches, likely matches, and repositories not checked.
+## Optional hygiene check
+
+```bash
+node <skill-dir>/scripts/atlas.mjs doctor
+```
+Reports active repos missing descriptions/README summaries and modified forks with stale custom branches (>180 days).
+
+## Guardrails
+
+- **Read-only by default:** `atlas.mjs` never mutates GitHub state. Ask before modifying any repository or metadata, and present the full affected set and per-repo plan before coordinated multi-repo changes.
+- **Grounded evidence:** cite repo names, branches, manifest specs, or run URLs; distinguish confirmed findings from unchecked repos.
+- **Verify static lists:** treat hand-maintained repo lists (e.g., a `MAP.md`) as clues to verify against `atlas.mjs`, never as the inventory.
