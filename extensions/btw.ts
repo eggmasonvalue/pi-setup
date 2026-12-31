@@ -1,217 +1,149 @@
 import {
-	createAgentSession,
-	createExtensionRuntime,
+	convertToLlm,
 	getMarkdownTheme,
-	SessionManager,
-	type AgentSession,
-	type AgentSessionEvent,
+	getSelectListTheme,
 	type ExtensionAPI,
 	type ExtensionCommandContext,
 	type ExtensionContext,
-	type ResourceLoader,
 } from "@earendil-works/pi-coding-agent";
-import { type AssistantMessage, type ThinkingLevel as AiThinkingLevel } from "@earendil-works/pi-ai";
+import { clampThinkingLevel, type AssistantMessage, type Message } from "@earendil-works/pi-ai";
 import {
-	Container,
-	Input,
+	Editor,
 	Key,
 	Markdown,
 	matchesKey,
 	truncateToWidth,
 	visibleWidth,
+	wrapTextWithAnsi,
+	type Component,
 	type Focusable,
 	type KeybindingsManager,
 	type OverlayHandle,
 	type TUI,
+	type TuiMouseEvent,
+	type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 
 /**
- * BTW side-channel chat (`/btw` or `/btw <question>`).
+ * BTW ephemeral side-channel chat (`/btw` or `/btw <question>`).
  *
- * Opens a floating overlay running an ephemeral in-memory side session seeded
- * with the current main conversation branch (including compaction/branch
- * summaries), so you can ask quick side questions without polluting the main
- * transcript. The side thread is persisted on the active branch as custom
- * entries (`btw-thread-entry` / `btw-thread-reset`) and can optionally be
- * summarized and injected back into the main conversation on close.
+ * Opens a floating overlay backed directly by `ctx.modelRegistry.streamSimple()`.
+ * Snapshots the active main conversation once per BTW thread (so follow-ups reuse
+ * the prompt cache), runs with low reasoning and no tools, never writes custom
+ * entries to the main session JSONL, and discards the thread on close — with an
+ * inline option on exit to summarize and inject findings into the main chat.
  *
- * See `docs/extensions/btw.md` for full details.
+ * See `docs/extensions/btw.md` for details.
  */
 
-const BTW_ENTRY_TYPE = "btw-thread-entry";
-const BTW_RESET_TYPE = "btw-thread-reset";
-
-const BTW_SYSTEM_PROMPT = [
-	"You are BTW, a side-channel assistant embedded in the user's coding agent.",
-	"You have access to the main conversation context — use it to give informed answers.",
-	"Help with focused questions, planning, and quick explorations.",
-	"Be direct and practical.",
+const BTW_SYSTEM_ADDENDUM = [
+	"You are BTW, an ephemeral read-only side-channel assistant embedded in the user's coding agent.",
+	"You see a snapshot of the main conversation above and have NO tools.",
+	"Answer focused questions, explain code/decisions, or help think through next steps directly and concisely.",
 ].join(" ");
 
 const BTW_SUMMARY_PROMPT =
-	"Summarize this side conversation for handoff into the main conversation. Keep key decisions, findings, risks, and next actions. Output only the summary.";
+	"Summarize this side conversation for handoff into the main coding conversation. Keep key decisions, findings, risks, and next actions. Output only the concise summary.";
 
-type SessionThinkingLevel = "off" | AiThinkingLevel;
-
-type BtwDetails = {
+type BtwTurn = {
 	question: string;
 	answer: string;
+	assistantMessage: AssistantMessage;
 	timestamp: number;
-	provider: string;
-	model: string;
-	thinkingLevel: SessionThinkingLevel;
-	usage?: AssistantMessage["usage"];
+	markdown: Markdown;
 };
 
-type BtwResetDetails = {
-	timestamp: number;
+type PendingTurn = {
+	question: string;
+	answer: string;
+	markdown: Markdown;
+	state: "thinking" | "streaming" | "aborted" | "error";
+	error?: string;
 };
 
-type OverlayRuntime = {
+type BtwThread = {
+	capturedSessionId: string;
+	baseSystemPrompt: string;
+	baseMessages: Message[];
+	turns: BtwTurn[];
+	pending: PendingTurn | null;
+};
+
+type BusyMode = "idle" | "streaming" | "summarizing";
+
+type OverlayState = {
+	ctx: ExtensionCommandContext;
+	tui?: TUI;
 	handle?: OverlayHandle;
-	refresh?: () => void;
-	close?: () => void;
-	finish?: () => void;
-	setDraft?: (value: string) => void;
-	closed?: boolean;
+	component?: BtwOverlay;
+	done?: () => void;
+	closed: boolean;
 };
 
-type SideSessionRuntime = {
-	session: AgentSession;
-	modelKey: string;
-	unsubscribe: () => void;
-};
-
-type ToolCallInfo = {
-	toolCallId: string;
-	toolName: string;
-	args: string;
-	status: "running" | "done" | "error";
-};
-
-function createBtwResourceLoader(ctx: ExtensionContext, appendSystemPrompt: string[] = [BTW_SYSTEM_PROMPT]): ResourceLoader {
-	const extensionsResult = { extensions: [], errors: [], runtime: createExtensionRuntime() };
-	const systemPrompt = ctx.getSystemPrompt();
-
-	return {
-		getExtensions: () => extensionsResult,
-		getSkills: () => ({ skills: [], diagnostics: [] }),
-		getPrompts: () => ({ prompts: [], diagnostics: [] }),
-		getThemes: () => ({ themes: [], diagnostics: [] }),
-		getAgentsFiles: () => ({ agentsFiles: [] }),
-		getSystemPrompt: () => systemPrompt,
-		getSystemPromptSource: () => undefined,
-		getAppendSystemPrompt: () => appendSystemPrompt,
-		getAppendSystemPromptSources: () => [],
-		extendResources: () => {},
-		reload: async () => {},
-	};
-}
-
-function extractText(parts: AssistantMessage["content"]): string {
-	return parts
-		.filter((part) => part.type === "text")
+function extractText(content: AssistantMessage["content"]): string {
+	return content
+		.filter((part): part is Extract<AssistantMessage["content"][number], { type: "text" }> => part.type === "text")
 		.map((part) => part.text)
 		.join("\n")
 		.trim();
 }
 
-function extractEventAssistantText(message: unknown): string {
-	if (!message || typeof message !== "object") {
-		return "";
-	}
-
-	const maybeMessage = message as { role?: unknown; content?: unknown };
-	if (maybeMessage.role !== "assistant" || !Array.isArray(maybeMessage.content)) {
-		return "";
-	}
-
-	return maybeMessage.content
-		.filter((part): part is { type: "text"; text: string } => {
-			return !!part && typeof part === "object" && (part as { type?: unknown }).type === "text";
-		})
-		.map((part) => part.text)
-		.join("\n")
-		.trim();
+function buildBtwSystemPrompt(mainSystemPrompt: string): string {
+	const trimmed = mainSystemPrompt.trim();
+	return trimmed ? `${trimmed}\n\n${BTW_SYSTEM_ADDENDUM}` : BTW_SYSTEM_ADDENDUM;
 }
 
-function getLastAssistantMessage(session: AgentSession): AssistantMessage | null {
-	for (let i = session.state.messages.length - 1; i >= 0; i--) {
-		const message = session.state.messages[i];
-		if (message?.role === "assistant") {
-			return message as AssistantMessage;
-		}
-	}
-
-	return null;
-}
-
-/**
- * Build an in-memory SessionManager seeded with the main branch's active
- * conversation plus any prior BTW turns. Pi's AgentSession reads canonical
- * provider context from SessionManager (not `agent.state.messages`), so
- * seeding the SessionManager directly ensures the side session actually sees
- * the main conversation and previous BTW turns.
- */
-function createSeededSessionManager(ctx: ExtensionContext, thread: BtwDetails[]): SessionManager {
-	const header = ctx.sessionManager.getHeader();
-	const branch = ctx.sessionManager.getBranch();
-	const preloaded = header ? [header, ...branch] : branch;
-	const sm = SessionManager.inMemory(ctx.cwd, undefined, preloaded.length > 0 ? preloaded : undefined);
-
-	for (const item of thread) {
-		sm.appendMessage({
-			role: "user",
-			content: [{ type: "text", text: item.question }],
-			timestamp: item.timestamp,
-		});
-		sm.appendMessage({
-			role: "assistant",
-			content: [{ type: "text", text: item.answer }],
-			provider: item.provider,
-			model: item.model,
-			api: ctx.model?.api ?? "openai-responses",
-			usage:
-				item.usage ?? {
-					input: 0,
-					output: 0,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 0,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-				},
-			stopReason: "stop",
-			timestamp: item.timestamp,
-		});
-	}
-
-	return sm;
-}
-
-function formatThread(thread: BtwDetails[]): string {
-	return thread
-		.map((item) => `User: ${item.question.trim()}\nAssistant: ${item.answer.trim()}`)
+function formatThreadForSummary(turns: BtwTurn[]): string {
+	return turns
+		.map((turn) => `User: ${turn.question.trim()}\n\nAssistant: ${turn.answer.trim()}`)
 		.join("\n\n---\n\n");
 }
 
-function notify(ctx: ExtensionContext | ExtensionCommandContext, message: string, level: "info" | "warning" | "error"): void {
+function hasRecordedUsage(usage: AssistantMessage["usage"] | undefined): usage is AssistantMessage["usage"] {
+	return Boolean(usage && (usage.totalTokens > 0 || usage.cost.total > 0));
+}
+
+function notify(ctx: ExtensionContext, message: string, level: "info" | "warning" | "error"): void {
 	if (ctx.hasUI) {
 		ctx.ui.notify(message, level);
 	}
 }
 
-class BtwOverlay extends Container implements Focusable {
-	private readonly input: Input;
+function createTurnMarkdown(text = ""): Markdown {
+	return new Markdown(text, 0, 0, getMarkdownTheme());
+}
+
+function renderWrappedUserQuestion(question: string, width: number, theme: ExtensionContext["ui"]["theme"]): string[] {
+	const prefix = theme.fg("accent", theme.bold("You: "));
+	const indent = "     ";
+	const bodyWidth = Math.max(8, width - 5);
+	const wrapped = wrapTextWithAnsi(question.trim(), bodyWidth);
+	if (wrapped.length === 0) {
+		return [prefix];
+	}
+	return wrapped.map((line, index) => (index === 0 ? `${prefix}${line}` : `${indent}${line}`));
+}
+
+class BtwOverlay implements Component, Focusable {
 	private readonly tui: TUI;
 	private readonly theme: ExtensionContext["ui"]["theme"];
 	private readonly keybindings: KeybindingsManager;
+	private readonly editor: Editor;
+	private readonly getHeaderRight: () => string;
 	private readonly getTranscript: (width: number, theme: ExtensionContext["ui"]["theme"]) => string[];
 	private readonly getStatus: () => string;
-	private readonly onSubmitCallback: (value: string) => void;
-	private readonly onDismissCallback: () => void;
-	private transcriptScrollOffset = 0;
-	private transcriptHeight = 0;
+	private readonly getBusyMode: () => BusyMode;
+	private readonly hasTurns: () => boolean;
+	private readonly onSubmitQuestion: (value: string) => void;
+	private readonly onAbort: () => void;
+	private readonly onReset: () => void;
+	private readonly onDiscard: () => void;
+	private readonly onInject: () => void;
+
+	private scrollOffset = 0;
+	private transcriptHeight = 6;
 	private transcriptTotalLines = 0;
+	private confirmingExit = false;
 	private _focused = false;
 
 	get focused(): boolean {
@@ -220,102 +152,183 @@ class BtwOverlay extends Container implements Focusable {
 
 	set focused(value: boolean) {
 		this._focused = value;
-		this.input.focused = value;
+		this.editor.focused = value && !this.confirmingExit;
 	}
 
 	constructor(
 		tui: TUI,
 		theme: ExtensionContext["ui"]["theme"],
 		keybindings: KeybindingsManager,
-		getTranscript: (width: number, theme: ExtensionContext["ui"]["theme"]) => string[],
-		getStatus: () => string,
-		onSubmit: (value: string) => void,
-		onDismiss: () => void,
+		callbacks: {
+			getHeaderRight: () => string;
+			getTranscript: (width: number, theme: ExtensionContext["ui"]["theme"]) => string[];
+			getStatus: () => string;
+			getBusyMode: () => BusyMode;
+			hasTurns: () => boolean;
+			onSubmitQuestion: (value: string) => void;
+			onAbort: () => void;
+			onReset: () => void;
+			onDiscard: () => void;
+			onInject: () => void;
+		},
 	) {
-		super();
 		this.tui = tui;
 		this.theme = theme;
 		this.keybindings = keybindings;
-		this.getTranscript = getTranscript;
-		this.getStatus = getStatus;
-		this.onSubmitCallback = onSubmit;
-		this.onDismissCallback = onDismiss;
+		this.getHeaderRight = callbacks.getHeaderRight;
+		this.getTranscript = callbacks.getTranscript;
+		this.getStatus = callbacks.getStatus;
+		this.getBusyMode = callbacks.getBusyMode;
+		this.hasTurns = callbacks.hasTurns;
+		this.onSubmitQuestion = callbacks.onSubmitQuestion;
+		this.onAbort = callbacks.onAbort;
+		this.onReset = callbacks.onReset;
+		this.onDiscard = callbacks.onDiscard;
+		this.onInject = callbacks.onInject;
 
-		this.input = new Input();
-		this.input.onSubmit = (value) => {
-			this.onSubmitCallback(value);
-		};
-		this.input.onEscape = () => {
-			this.onDismissCallback();
+		this.editor = new Editor(
+			tui,
+			{
+				borderColor: (s) => theme.fg("borderMuted", s),
+				selectList: getSelectListTheme(),
+			},
+			{ paddingX: 1 },
+		);
+		this.editor.onSubmit = (value) => {
+			const trimmed = value.trim();
+			if (!trimmed) {
+				this.tui.requestRender();
+				return;
+			}
+			this.scrollToBottom();
+			this.onSubmitQuestion(trimmed);
 		};
 	}
 
-	handleInput(data: string): void {
-		if (this.keybindings.matches(data, "tui.select.cancel")) {
-			this.onDismissCallback();
-			return;
-		}
+	clearExitConfirm(): void {
+		if (!this.confirmingExit) return;
+		this.confirmingExit = false;
+		this.editor.focused = this._focused;
+	}
 
-		if (matchesKey(data, Key.up)) {
-			this.scrollTranscriptBy(1);
-			return;
-		}
+	scrollToBottom(): void {
+		this.scrollOffset = 0;
+		this.tui.requestRender();
+	}
 
-		if (matchesKey(data, Key.down)) {
-			this.scrollTranscriptBy(-1);
-			return;
-		}
-
-		if (this.keybindings.matches(data, "tui.select.pageUp")) {
-			this.scrollTranscriptBy(this.transcriptHeight || 1);
-			return;
-		}
-
-		if (this.keybindings.matches(data, "tui.select.pageDown")) {
-			this.scrollTranscriptBy(-(this.transcriptHeight || 1));
-			return;
-		}
-
-		if (matchesKey(data, Key.home)) {
-			this.scrollToTop();
-			return;
-		}
-
-		if (matchesKey(data, Key.end)) {
-			this.scrollToBottom();
-			return;
-		}
-
-		this.input.handleInput(data);
+	setDraft(value: string): void {
+		this.editor.setText(value);
+		this.tui.requestRender();
 	}
 
 	private getMaxScroll(): number {
 		return Math.max(0, this.transcriptTotalLines - this.transcriptHeight);
 	}
 
-	private scrollTranscriptBy(deltaFromBottom: number): void {
+	private scrollBy(deltaFromBottom: number): void {
 		const maxScroll = this.getMaxScroll();
-		this.transcriptScrollOffset = Math.max(0, Math.min(this.transcriptScrollOffset + deltaFromBottom, maxScroll));
+		this.scrollOffset = Math.max(0, Math.min(this.scrollOffset + deltaFromBottom, maxScroll));
 		this.tui.requestRender();
 	}
 
-	private scrollToTop(): void {
-		this.transcriptScrollOffset = this.getMaxScroll();
-		this.tui.requestRender();
+	private tryScrollKey(data: string): boolean {
+		if (this.keybindings.matches(data, "tui.select.pageUp")) {
+			this.scrollBy(Math.max(1, this.transcriptHeight - 1));
+			return true;
+		}
+		if (this.keybindings.matches(data, "tui.select.pageDown")) {
+			this.scrollBy(-Math.max(1, this.transcriptHeight - 1));
+			return true;
+		}
+		if (matchesKey(data, Key.alt("up"))) {
+			this.scrollBy(3);
+			return true;
+		}
+		if (matchesKey(data, Key.alt("down"))) {
+			this.scrollBy(-3);
+			return true;
+		}
+		if (this.editor.getText().length === 0) {
+			if (matchesKey(data, Key.up)) {
+				this.scrollBy(1);
+				return true;
+			}
+			if (matchesKey(data, Key.down)) {
+				this.scrollBy(-1);
+				return true;
+			}
+		}
+		return false;
 	}
 
-	private scrollToBottom(): void {
-		this.transcriptScrollOffset = 0;
-		this.tui.requestRender();
+	invalidate(): void {
+		this.editor.invalidate();
 	}
 
-	setDraft(value: string): void {
-		this.input.setValue(value);
-		this.tui.requestRender();
+	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		if (event.type === "wheel" && event.wheelDelta) {
+			this.scrollBy(-event.wheelDelta);
+			return { handled: true, render: true };
+		}
+		return undefined;
 	}
 
-	getDraft(): string {
-		return this.input.getValue();
+	handleInput(data: string): void {
+		if (this.confirmingExit) {
+			if (this.tryScrollKey(data)) {
+				return;
+			}
+			if (
+				this.keybindings.matches(data, "tui.select.cancel") ||
+				matchesKey(data, Key.enter) ||
+				data === "d" ||
+				data === "D"
+			) {
+				this.confirmingExit = false;
+				this.onDiscard();
+				return;
+			}
+			if (data === "i" || data === "I" || data === "s" || data === "S") {
+				this.confirmingExit = false;
+				this.editor.focused = this._focused;
+				this.onInject();
+				return;
+			}
+			if (data === "c" || data === "C" || matchesKey(data, Key.backspace)) {
+				this.clearExitConfirm();
+				this.tui.requestRender();
+				return;
+			}
+			return;
+		}
+
+		if (this.keybindings.matches(data, "tui.select.cancel")) {
+			if (this.getBusyMode() !== "idle") {
+				this.onAbort();
+				return;
+			}
+			if (!this.hasTurns()) {
+				this.onDiscard();
+				return;
+			}
+			this.confirmingExit = true;
+			this.editor.focused = false;
+			this.tui.requestRender();
+			return;
+		}
+
+		if (matchesKey(data, Key.ctrl("l"))) {
+			this.onReset();
+			return;
+		}
+
+		if (this.tryScrollKey(data)) {
+			return;
+		}
+
+		this.editor.disableSubmit = this.getBusyMode() !== "idle";
+		this.editor.handleInput(data);
+		this.tui.requestRender();
 	}
 
 	private frameLine(content: string, innerWidth: number): string {
@@ -324,37 +337,69 @@ class BtwOverlay extends Container implements Focusable {
 		return `${this.theme.fg("borderMuted", "│")}${truncated}${" ".repeat(padding)}${this.theme.fg("borderMuted", "│")}`;
 	}
 
-	private borderLine(innerWidth: number, edge: "top" | "bottom"): string {
-		const left = edge === "top" ? "┌" : "└";
-		const right = edge === "top" ? "┐" : "┘";
+	private ruleLine(innerWidth: number, left: string, right: string): string {
 		return this.theme.fg("borderMuted", `${left}${"─".repeat(innerWidth)}${right}`);
 	}
 
-	override render(width: number): string[] {
-		const dialogWidth = Math.max(56, Math.min(width, Math.floor(width * 0.9)));
-		const innerWidth = Math.max(40, dialogWidth - 2);
+	render(width: number): string[] {
+		const safeWidth = Math.max(24, width);
+		const innerWidth = safeWidth - 2;
 		const terminalRows = this.tui.terminal.rows || process.stdout.rows || 30;
-		const dialogHeight = Math.max(16, Math.min(30, Math.floor(terminalRows * 0.75)));
-		const chromeHeight = 7;
-		const transcriptHeight = Math.max(6, dialogHeight - chromeHeight);
+		const maxDialogHeight = Math.max(12, Math.floor(terminalRows * 0.8) - 2);
+
+		const busyMode = this.getBusyMode();
+		this.editor.disableSubmit = busyMode !== "idle";
+		this.editor.focused = this._focused && !this.confirmingExit;
+
+		const rawEditorLines = this.editor.render(innerWidth);
+		const editorContentLines = rawEditorLines.length >= 3 ? rawEditorLines.slice(1, -1) : rawEditorLines;
+		const maxEditorRows = Math.max(1, Math.min(editorContentLines.length, Math.max(1, maxDialogHeight - 11)));
+		const visibleEditorLines =
+			editorContentLines.length > maxEditorRows
+				? editorContentLines.slice(editorContentLines.length - maxEditorRows)
+				: editorContentLines;
+
+		// Exact chrome: top border(1) + header(1) + sep(1) + sep(1) + status(1) + editor(N) + footer(1) + bottom border(1)
+		const chromeHeight = 7 + visibleEditorLines.length;
+		const transcriptHeight = Math.max(4, maxDialogHeight - chromeHeight);
 		this.transcriptHeight = transcriptHeight;
 
 		const transcript = this.getTranscript(innerWidth, this.theme);
 		this.transcriptTotalLines = transcript.length;
 		const maxScroll = this.getMaxScroll();
-		this.transcriptScrollOffset = Math.max(0, Math.min(this.transcriptScrollOffset, maxScroll));
-		const startIndex = Math.max(0, transcript.length - transcriptHeight - this.transcriptScrollOffset);
+		this.scrollOffset = Math.max(0, Math.min(this.scrollOffset, maxScroll));
+		const startIndex = Math.max(0, transcript.length - transcriptHeight - this.scrollOffset);
 		const visibleTranscript = transcript.slice(startIndex, startIndex + transcriptHeight);
 		const transcriptPadding = Math.max(0, transcriptHeight - visibleTranscript.length);
 
-		const status = this.getStatus();
-		const inputLine = this.input.render(innerWidth)[0] ?? "";
+		const titleLeft = this.theme.fg("accent", this.theme.bold(" BTW"));
+		const headerRightRaw = this.getHeaderRight();
+		const headerRight = headerRightRaw ? this.theme.fg("dim", `${headerRightRaw} `) : "";
+		const headerGap = Math.max(1, innerWidth - visibleWidth(titleLeft) - visibleWidth(headerRight));
+		const headerLine = `${titleLeft}${" ".repeat(headerGap)}${headerRight}`;
 
-		const lines = [
-			this.borderLine(innerWidth, "top"),
-			this.frameLine(this.theme.fg("accent", this.theme.bold(" BTW side chat ")), innerWidth),
-			this.frameLine(this.theme.fg("dim", "Separate side conversation. Esc closes."), innerWidth),
-			this.theme.fg("borderMuted", `├${"─".repeat(innerWidth)}┤`),
+		const statusContent = this.confirmingExit
+			? `${this.theme.fg("warning", this.theme.bold(" Close BTW? "))}${this.theme.fg("text", "[Esc/Enter] Discard")} ${this.theme.fg("dim", "·")} ${this.theme.fg("accent", "[i] Summarize → main")} ${this.theme.fg("dim", "·")} ${this.theme.fg("dim", "[c] Keep chatting")}`
+			: this.theme.fg(busyMode === "idle" ? "dim" : "warning", ` ${this.getStatus()}`);
+
+		const scrollInfo =
+			this.transcriptTotalLines > this.transcriptHeight
+				? `${Math.min(this.transcriptTotalLines, startIndex + 1)}-${Math.min(this.transcriptTotalLines, startIndex + this.transcriptHeight)}/${this.transcriptTotalLines} `
+				: "";
+		const footerLeftText =
+			busyMode !== "idle"
+				? " Esc abort · PgUp/PgDn scroll"
+				: " Enter send · Esc close · Ctrl+L reset · PgUp/PgDn scroll";
+		const footerRight = scrollInfo ? this.theme.fg("dim", scrollInfo) : "";
+		const maxFooterLeft = footerRight ? Math.max(0, innerWidth - visibleWidth(footerRight) - 1) : innerWidth;
+		const footerLeft = truncateToWidth(this.theme.fg("dim", footerLeftText), maxFooterLeft, "…");
+		const footerGap = footerRight ? Math.max(1, innerWidth - visibleWidth(footerLeft) - visibleWidth(footerRight)) : 0;
+		const footerLine = footerRight ? `${footerLeft}${" ".repeat(footerGap)}${footerRight}` : footerLeft;
+
+		const lines: string[] = [
+			this.ruleLine(innerWidth, "┌", "┐"),
+			this.frameLine(headerLine, innerWidth),
+			this.ruleLine(innerWidth, "├", "┤"),
 		];
 
 		for (const line of visibleTranscript) {
@@ -364,133 +409,150 @@ class BtwOverlay extends Container implements Focusable {
 			lines.push(this.frameLine("", innerWidth));
 		}
 
-		lines.push(this.theme.fg("borderMuted", `├${"─".repeat(innerWidth)}┤`));
-		lines.push(this.frameLine(this.theme.fg("warning", status), innerWidth));
-		lines.push(`${this.theme.fg("borderMuted", "│")}${inputLine}${this.theme.fg("borderMuted", "│")}`);
-		const scrollInfo =
-			this.transcriptTotalLines > this.transcriptHeight
-				? ` · ${Math.min(this.transcriptTotalLines, startIndex + 1)}-${Math.min(this.transcriptTotalLines, startIndex + this.transcriptHeight)}/${this.transcriptTotalLines}`
-				: "";
-		lines.push(
-			this.frameLine(
-				this.theme.fg("dim", `Enter submit · Esc close · ↑↓/PgUp/PgDn/Home/End scroll${scrollInfo}`),
-				innerWidth,
-			),
-		);
-		lines.push(this.borderLine(innerWidth, "bottom"));
+		lines.push(this.ruleLine(innerWidth, "├", "┤"));
+		lines.push(this.frameLine(statusContent, innerWidth));
+		for (const editorLine of visibleEditorLines) {
+			lines.push(`${this.theme.fg("borderMuted", "│")}${editorLine}${this.theme.fg("borderMuted", "│")}`);
+		}
+		lines.push(this.frameLine(footerLine, innerWidth));
+		lines.push(this.ruleLine(innerWidth, "└", "┘"));
 
 		return lines;
 	}
 }
 
 export default function btwExtension(pi: ExtensionAPI) {
-	let thread: BtwDetails[] = [];
-	let pendingQuestion: string | null = null;
-	let pendingAnswer = "";
-	let pendingError: string | null = null;
-	let pendingToolCalls: ToolCallInfo[] = [];
-	let sideBusy = false;
-	let overlayStatus = "Ready";
-	let overlayDraft = "";
-	let overlayRuntime: OverlayRuntime | null = null;
-	let activeSideSession: SideSessionRuntime | null = null;
-	let overlayRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+	let activeThread: BtwThread | null = null;
+	let activeOverlay: OverlayState | null = null;
+	let activeAbort: AbortController | null = null;
+	let busyMode: BusyMode = "idle";
+	let statusText = "Ready";
+	let refreshTimer: ReturnType<typeof setTimeout> | null = null;
 
-	function getModelKey(ctx: ExtensionContext): string {
-		const model = ctx.model;
-		return model ? `${model.provider}/${model.id}` : "none";
-	}
-
-	function renderMarkdownLines(text: string, width: number): string[] {
-		if (!text) return [];
-		try {
-			const md = new Markdown(text, 0, 0, getMarkdownTheme());
-			return [...md.render(width)];
-		} catch {
-			return text.split("\n").flatMap((line) => {
-				if (!line) return [""];
-				const wrapped: string[] = [];
-				for (let i = 0; i < line.length; i += width) {
-					wrapped.push(line.slice(i, i + width));
-				}
-				return wrapped.length > 0 ? wrapped : [""];
-			});
+	function clearRefreshTimer(): void {
+		if (refreshTimer) {
+			clearTimeout(refreshTimer);
+			refreshTimer = null;
 		}
 	}
 
-	function formatToolArgs(toolName: string, args: unknown): string {
-		if (!args || typeof args !== "object") return "";
-		const a = args as Record<string, unknown>;
-		switch (toolName) {
-			case "bash":
-				return typeof a.command === "string" ? truncateToWidth(a.command.split("\n")[0]!, 50, "…") : "";
-			case "read":
-			case "write":
-			case "edit":
-				return typeof a.path === "string" ? a.path : "";
-			default: {
-				const first = Object.values(a)[0];
-				return typeof first === "string" ? truncateToWidth(first.split("\n")[0]!, 40, "…") : "";
-			}
+	function requestRender(throttled = false): void {
+		if (!activeOverlay || activeOverlay.closed) {
+			return;
+		}
+		if (!throttled) {
+			clearRefreshTimer();
+			activeOverlay.tui?.requestRender();
+			return;
+		}
+		if (refreshTimer) {
+			return;
+		}
+		refreshTimer = setTimeout(() => {
+			refreshTimer = null;
+			if (!activeOverlay || activeOverlay.closed) return;
+			activeOverlay.tui?.requestRender();
+		}, 16);
+	}
+
+	function setStatus(text: string, throttled = false): void {
+		statusText = text;
+		requestRender(throttled);
+	}
+
+	function createSnapshotThread(ctx: ExtensionContext): BtwThread {
+		const projection = ctx.sessionManager.buildSessionProjection();
+		return {
+			capturedSessionId: ctx.sessionManager.getSessionId(),
+			baseSystemPrompt: buildBtwSystemPrompt(ctx.getSystemPrompt()),
+			baseMessages: convertToLlm(projection.messages),
+			turns: [],
+			pending: null,
+		};
+	}
+
+	function abortActiveRequest(): void {
+		if (activeAbort) {
+			activeAbort.abort();
+			activeAbort = null;
 		}
 	}
 
-	function renderToolCallLines(
-		toolCalls: ToolCallInfo[],
-		theme: ExtensionContext["ui"]["theme"],
-		width: number,
-	): string[] {
-		const lines: string[] = [];
-		for (const tc of toolCalls) {
-			const icon = tc.status === "running" ? "⚙" : tc.status === "error" ? "✗" : "✓";
-			const color = tc.status === "error" ? "error" : tc.status === "done" ? "success" : "dim";
-			const label = theme.fg(color, `${icon} `) + theme.fg("toolTitle", tc.toolName);
-			const argsText = tc.args ? theme.fg("dim", ` ${tc.args}`) : "";
-			lines.push(truncateToWidth(`  ${label}${argsText}`, width, ""));
+	function closeOverlay(): void {
+		abortActiveRequest();
+		clearRefreshTimer();
+		const overlay = activeOverlay;
+		activeOverlay = null;
+		activeThread = null;
+		busyMode = "idle";
+		statusText = "Ready";
+		if (overlay && !overlay.closed) {
+			overlay.closed = true;
+			overlay.done?.();
 		}
-		return lines;
+	}
+
+	function recordBtwUsage(
+		ctx: ExtensionContext,
+		capturedSessionId: string,
+		message: AssistantMessage,
+		note?: string,
+	): void {
+		if (ctx.sessionManager.getSessionId() !== capturedSessionId) {
+			return;
+		}
+		if (!hasRecordedUsage(message.usage)) {
+			return;
+		}
+		pi.appendUsage({
+			kind: "btw",
+			provider: message.provider,
+			model: message.responseModel ?? message.model,
+			usage: message.usage,
+			...(note ? { note } : {}),
+		});
 	}
 
 	function getTranscriptLines(width: number, theme: ExtensionContext["ui"]["theme"]): string[] {
-		try {
-			return getTranscriptLinesInner(width, theme);
-		} catch (error) {
-			return [theme.fg("error", `Render error: ${error instanceof Error ? error.message : String(error)}`)];
-		}
-	}
-
-	function getTranscriptLinesInner(width: number, theme: ExtensionContext["ui"]["theme"]): string[] {
-		if (thread.length === 0 && !pendingQuestion && !pendingAnswer && !pendingError) {
-			return [theme.fg("dim", "No BTW messages yet. Type a question below.")];
+		const thread = activeThread;
+		if (!thread || (thread.turns.length === 0 && !thread.pending)) {
+			return [theme.fg("dim", " Ephemeral side chat (main context snapshotted). Ask anything below.")];
 		}
 
 		const lines: string[] = [];
-		for (const item of thread) {
-			const userText = item.question.trim().split("\n")[0] ?? "";
-			lines.push(theme.fg("accent", theme.bold("You: ")) + truncateToWidth(userText, width - 5, "…"));
-			lines.push("");
+		const contentWidth = Math.max(12, width - 2);
+		const pad = (line: string) => ` ${line}`;
 
-			const mdLines = renderMarkdownLines(item.answer, width);
-			lines.push(...mdLines);
+		for (const turn of thread.turns) {
+			for (const qLine of renderWrappedUserQuestion(turn.question, contentWidth, theme)) {
+				lines.push(pad(qLine));
+			}
+			lines.push("");
+			for (const mdLine of turn.markdown.render(contentWidth)) {
+				lines.push(pad(mdLine));
+			}
 			lines.push("");
 		}
 
-		if (pendingQuestion) {
-			const userText = pendingQuestion.trim().split("\n")[0] ?? "";
-			lines.push(theme.fg("accent", theme.bold("You: ")) + truncateToWidth(userText, width - 5, "…"));
-
-			if (pendingToolCalls.length > 0) {
-				lines.push(...renderToolCallLines(pendingToolCalls, theme, width));
+		if (thread.pending) {
+			const pending = thread.pending;
+			for (const qLine of renderWrappedUserQuestion(pending.question, contentWidth, theme)) {
+				lines.push(pad(qLine));
 			}
-
-			if (pendingError) {
-				lines.push(theme.fg("error", `❌ ${pendingError}`));
-			} else if (pendingAnswer) {
-				lines.push("");
-				const mdLines = renderMarkdownLines(pendingAnswer, width);
-				lines.push(...mdLines);
-			} else if (pendingToolCalls.length === 0) {
-				lines.push(theme.fg("dim", "…"));
+			lines.push("");
+			if (pending.answer) {
+				for (const mdLine of pending.markdown.render(contentWidth)) {
+					lines.push(pad(mdLine));
+				}
+			}
+			if (pending.state === "thinking" && !pending.answer) {
+				lines.push(pad(theme.fg("dim", "Thinking…")));
+			} else if (pending.state === "streaming" && !pending.answer) {
+				lines.push(pad(theme.fg("dim", "…")));
+			} else if (pending.state === "aborted") {
+				lines.push(pad(theme.fg("warning", "(aborted)")));
+			} else if (pending.state === "error") {
+				lines.push(pad(theme.fg("error", `Error: ${pending.error ?? "Request failed."}`)));
 			}
 		}
 
@@ -500,343 +562,223 @@ export default function btwExtension(pi: ExtensionAPI) {
 		return lines;
 	}
 
-	function syncOverlay(): void {
-		overlayRuntime?.refresh?.();
-	}
-
-	function scheduleOverlayRefresh(): void {
-		if (overlayRefreshTimer) {
+	async function sendQuestion(question: string): Promise<void> {
+		const overlay = activeOverlay;
+		const thread = activeThread;
+		if (!overlay || overlay.closed || !thread) {
+			return;
+		}
+		if (busyMode !== "idle") {
+			setStatus("Wait for the current response or press Esc to abort.");
 			return;
 		}
 
-		overlayRefreshTimer = setTimeout(() => {
-			overlayRefreshTimer = null;
-			syncOverlay();
-		}, 16);
-	}
-
-	function setOverlayStatus(status: string, throttled = false): void {
-		overlayStatus = status;
-		if (throttled) {
-			scheduleOverlayRefresh();
-		} else {
-			syncOverlay();
-		}
-	}
-
-	function dismissOverlay(): void {
-		overlayRuntime?.close?.();
-		overlayRuntime = null;
-		if (overlayRefreshTimer) {
-			clearTimeout(overlayRefreshTimer);
-			overlayRefreshTimer = null;
-		}
-	}
-
-	function setOverlayDraft(value: string): void {
-		overlayDraft = value;
-		overlayRuntime?.setDraft?.(value);
-	}
-
-	async function disposeSideSession(): Promise<void> {
-		const current = activeSideSession;
-		activeSideSession = null;
-		if (!current) {
-			return;
-		}
-
-		try {
-			current.unsubscribe();
-		} catch {
-			// Ignore unsubscribe errors during cleanup.
-		}
-
-		try {
-			await current.session.abort();
-		} catch {
-			// Ignore abort errors during cleanup.
-		}
-		current.session.dispose();
-
-		if (overlayRefreshTimer) {
-			clearTimeout(overlayRefreshTimer);
-			overlayRefreshTimer = null;
-		}
-	}
-
-	async function resetThread(_ctx: ExtensionContext | ExtensionCommandContext, persist = true): Promise<void> {
-		thread = [];
-		pendingQuestion = null;
-		pendingAnswer = "";
-		pendingError = null;
-		pendingToolCalls = [];
-		sideBusy = false;
-		setOverlayDraft("");
-		setOverlayStatus("Ready");
-		await disposeSideSession();
-		if (persist) {
-			const details: BtwResetDetails = { timestamp: Date.now() };
-			pi.appendEntry(BTW_RESET_TYPE, details);
-		}
-		syncOverlay();
-	}
-
-	async function restoreThread(ctx: ExtensionContext): Promise<void> {
-		await disposeSideSession();
-		thread = [];
-		pendingQuestion = null;
-		pendingAnswer = "";
-		pendingError = null;
-		pendingToolCalls = [];
-		sideBusy = false;
-		overlayStatus = "Ready";
-		overlayDraft = "";
-		const branch = ctx.sessionManager.getBranch();
-		let lastResetIndex = -1;
-		for (let i = 0; i < branch.length; i++) {
-			const entry = branch[i];
-			if (entry?.type === "custom" && entry.customType === BTW_RESET_TYPE) {
-				lastResetIndex = i;
-			}
-		}
-
-		for (const entry of branch.slice(lastResetIndex + 1)) {
-			if (entry.type !== "custom" || entry.customType !== BTW_ENTRY_TYPE) {
-				continue;
-			}
-			const details = entry.data as BtwDetails | undefined;
-			if (!details?.question || !details.answer) {
-				continue;
-			}
-			thread.push(details);
-		}
-
-		syncOverlay();
-	}
-
-	async function createSideSession(ctx: ExtensionCommandContext): Promise<SideSessionRuntime | null> {
-		if (!ctx.model) {
-			return null;
-		}
-
-		const seededSessionManager = createSeededSessionManager(ctx, thread);
-
-		const { session } = await createAgentSession({
-			cwd: ctx.cwd,
-			sessionManager: seededSessionManager,
-			model: ctx.model,
-			thinkingLevel: pi.getThinkingLevel() as SessionThinkingLevel,
-			tools: ["read", "bash", "edit", "write"],
-			resourceLoader: createBtwResourceLoader(ctx),
-		});
-
-		const unsubscribe = session.subscribe((event: AgentSessionEvent) => {
-			if (!sideBusy || !pendingQuestion) {
-				return;
-			}
-
-			switch (event.type) {
-				case "message_start":
-				case "message_update":
-				case "message_end": {
-					const streamed = extractEventAssistantText(event.message);
-					if (streamed) {
-						pendingAnswer = streamed;
-						pendingError = null;
-					}
-					setOverlayStatus(event.type === "message_end" ? "Finalizing side response..." : "Streaming side response...", true);
-					return;
-				}
-				case "tool_execution_start": {
-					const toolName = event.toolName ?? "unknown";
-					try {
-						pendingToolCalls.push({
-							toolCallId: event.toolCallId ?? "",
-							toolName,
-							args: formatToolArgs(toolName, event.args),
-							status: "running",
-						});
-					} catch {
-						// Ignore tool tracking failures
-					}
-					setOverlayStatus(`Running tool: ${toolName}...`, true);
-					return;
-				}
-				case "tool_execution_end": {
-					const tc =
-						(event.toolCallId
-							? pendingToolCalls.find((t) => t.toolCallId === event.toolCallId)
-							: undefined) ??
-						pendingToolCalls.find((t) => t.toolName === event.toolName && t.status === "running");
-					if (tc) {
-						tc.status = event.isError ? "error" : "done";
-					}
-					setOverlayStatus("Streaming side response...", true);
-					return;
-				}
-				case "turn_end": {
-					setOverlayStatus("Finalizing side response...", true);
-					return;
-				}
-				default:
-					return;
-			}
-		});
-
-		return {
-			session,
-			modelKey: getModelKey(ctx),
-			unsubscribe,
-		};
-	}
-
-	async function ensureSideSession(ctx: ExtensionCommandContext): Promise<SideSessionRuntime | null> {
-		if (!ctx.model) {
-			return null;
-		}
-
-		const expectedModelKey = getModelKey(ctx);
-		if (activeSideSession && activeSideSession.modelKey === expectedModelKey) {
-			return activeSideSession;
-		}
-
-		await disposeSideSession();
-		activeSideSession = await createSideSession(ctx);
-		return activeSideSession;
-	}
-
-	async function ensureOverlay(ctx: ExtensionCommandContext | ExtensionContext): Promise<void> {
-		if (ctx.mode !== "tui") {
-			return;
-		}
-
-		if (overlayRuntime?.handle) {
-			overlayRuntime.handle.setHidden(false);
-			overlayRuntime.handle.focus();
-			overlayRuntime.refresh?.();
-			return;
-		}
-
-		const runtime: OverlayRuntime = {};
-		const closeRuntime = () => {
-			if (runtime.closed) {
-				return;
-			}
-			runtime.closed = true;
-			if (overlayRuntime === runtime) {
-				overlayRuntime = null;
-			}
-			// Finish via done() only — Pi owns overlay removal on ctx.ui.custom() overlays.
-			runtime.finish?.();
-		};
-		runtime.close = closeRuntime;
-		overlayRuntime = runtime;
-
-		void ctx.ui
-			.custom<void>(
-				async (tui, theme, keybindings, done) => {
-					runtime.finish = () => done();
-
-					const overlay = new BtwOverlay(
-						tui,
-						theme,
-						keybindings,
-						(width, t) => getTranscriptLines(width, t),
-						() => overlayStatus,
-						(value) => {
-							void submitFromOverlay(ctx, value);
-						},
-						() => {
-							void closeOverlayFlow(ctx);
-						},
-					);
-
-					overlay.focused = true;
-					overlay.setDraft(overlayDraft);
-					runtime.setDraft = (value) => overlay.setDraft(value);
-					runtime.refresh = () => {
-						overlay.focused = runtime.handle?.isFocused() ?? false;
-						tui.requestRender();
-					};
-					runtime.close = () => {
-						overlayDraft = overlay.getDraft();
-						closeRuntime();
-					};
-
-					if (runtime.closed) {
-						done();
-					}
-
-					return overlay;
-				},
-				{
-					overlay: true,
-					overlayOptions: {
-						width: "80%",
-						minWidth: 72,
-						maxHeight: "78%",
-						anchor: "top-center",
-						margin: { top: 1, left: 2, right: 2 },
-					},
-					onHandle: (handle) => {
-						runtime.handle = handle;
-						handle.focus();
-						if (runtime.closed) {
-							closeRuntime();
-						}
-					},
-				},
-			)
-			.catch((error) => {
-				if (overlayRuntime === runtime) {
-					overlayRuntime = null;
-				}
-				notify(ctx, error instanceof Error ? error.message : String(error), "error");
-			});
-	}
-
-	async function summarizeThread(ctx: ExtensionContext, items: BtwDetails[]): Promise<string> {
+		const ctx = overlay.ctx;
 		const model = ctx.model;
 		if (!model) {
-			throw new Error("No active model selected.");
-		}
-
-		const response = await ctx.modelRegistry
-			.streamSimple(
-				model,
-				{
-					systemPrompt: BTW_SUMMARY_PROMPT,
-					messages: [
-						{
-							role: "user",
-							content: [{ type: "text", text: formatThread(items) }],
-							timestamp: Date.now(),
-						},
-					],
-				},
-				{ reasoning: undefined, signal: ctx.signal },
-			)
-			.result();
-
-		if (response.stopReason === "aborted") {
-			throw new Error("Summary request was aborted.");
-		}
-		if (response.stopReason === "error") {
-			throw new Error(response.errorMessage || "Summary request failed.");
-		}
-
-		return extractText(response.content) || "(No summary generated)";
-	}
-
-	async function injectSummaryIntoMain(ctx: ExtensionContext | ExtensionCommandContext): Promise<void> {
-		if (thread.length === 0) {
-			notify(ctx, "No BTW thread to summarize.", "warning");
+			overlay.component?.setDraft(question);
+			setStatus("No active model selected.");
+			notify(ctx, "No active model selected.", "error");
 			return;
 		}
 
-		setOverlayStatus("Summarizing BTW thread for injection...");
+		const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
+		if (auth.ok === false) {
+			overlay.component?.setDraft(question);
+			setStatus(auth.error);
+			notify(ctx, auth.error, "error");
+			return;
+		}
+
+		const clamped = clampThinkingLevel(model, "low");
+		const reasoning = clamped === "off" ? undefined : clamped;
+		const now = Date.now();
+
+		const messages: Message[] = [...thread.baseMessages];
+		for (const turn of thread.turns) {
+			messages.push({
+				role: "user",
+				content: [{ type: "text", text: turn.question }],
+				timestamp: turn.timestamp,
+			});
+			messages.push(turn.assistantMessage);
+		}
+		messages.push({
+			role: "user",
+			content: [{ type: "text", text: question }],
+			timestamp: now,
+		});
+
+		const pending: PendingTurn = {
+			question,
+			answer: "",
+			markdown: createTurnMarkdown(""),
+			state: reasoning ? "thinking" : "streaming",
+		};
+		thread.pending = pending;
+		busyMode = "streaming";
+		const controller = new AbortController();
+		activeAbort = controller;
+		setStatus(reasoning ? "Thinking…" : "Streaming…");
+
 		try {
-			const summary = await summarizeThread(ctx, thread);
+			const stream = ctx.modelRegistry.streamSimple(
+				model,
+				{
+					systemPrompt: thread.baseSystemPrompt,
+					messages,
+				},
+				{
+					reasoning,
+					signal: controller.signal,
+				},
+			);
+
+			for await (const event of stream) {
+				if (activeThread !== thread) {
+					return;
+				}
+				switch (event.type) {
+					case "thinking_start":
+					case "thinking_delta":
+						if (!pending.answer) {
+							pending.state = "thinking";
+							setStatus("Thinking…", true);
+						}
+						break;
+					case "text_start":
+					case "text_delta":
+					case "text_end": {
+						const text = extractText(event.partial.content);
+						if (text !== pending.answer) {
+							pending.answer = text;
+							pending.markdown.setText(text);
+						}
+						pending.state = "streaming";
+						setStatus("Streaming…", true);
+						break;
+					}
+					default:
+						break;
+				}
+			}
+
+			const response = await stream.result();
+			recordBtwUsage(ctx, thread.capturedSessionId, response);
+
+			if (activeThread !== thread) {
+				return;
+			}
+
+			if (response.stopReason === "aborted") {
+				pending.state = "aborted";
+				setStatus("Aborted. Ask another question or press Esc to close.");
+				return;
+			}
+
+			if (response.stopReason === "error") {
+				const message = response.errorMessage || "BTW request failed.";
+				pending.state = "error";
+				pending.error = message;
+				setStatus("Request failed.");
+				return;
+			}
+
+			const answer = extractText(response.content) || "(No text response)";
+			pending.markdown.setText(answer);
+			thread.turns.push({
+				question,
+				answer,
+				assistantMessage: response,
+				timestamp: now,
+				markdown: pending.markdown,
+			});
+			thread.pending = null;
+			setStatus("Ready");
+		} catch (error) {
+			if (activeThread !== thread) {
+				return;
+			}
+			if (controller.signal.aborted) {
+				pending.state = "aborted";
+				setStatus("Aborted. Ask another question or press Esc to close.");
+				return;
+			}
+			const message = error instanceof Error ? error.message : String(error);
+			pending.state = "error";
+			pending.error = message;
+			setStatus("Request failed.");
+		} finally {
+			if (activeAbort === controller) {
+				activeAbort = null;
+			}
+			if (activeThread === thread) {
+				busyMode = "idle";
+				requestRender();
+			}
+		}
+	}
+
+	async function summarizeAndInject(): Promise<void> {
+		const overlay = activeOverlay;
+		const thread = activeThread;
+		if (!overlay || overlay.closed || !thread || thread.turns.length === 0) {
+			closeOverlay();
+			return;
+		}
+		if (busyMode !== "idle") {
+			return;
+		}
+
+		const ctx = overlay.ctx;
+		const model = ctx.model;
+		if (!model) {
+			setStatus("No active model selected.");
+			notify(ctx, "No active model selected.", "error");
+			return;
+		}
+
+		busyMode = "summarizing";
+		const controller = new AbortController();
+		activeAbort = controller;
+		setStatus("Summarizing for main chat… (Esc to cancel)");
+
+		try {
+			const response = await ctx.modelRegistry
+				.streamSimple(
+					model,
+					{
+						systemPrompt: BTW_SUMMARY_PROMPT,
+						messages: [
+							{
+								role: "user",
+								content: [{ type: "text", text: formatThreadForSummary(thread.turns) }],
+								timestamp: Date.now(),
+							},
+						],
+					},
+					{ reasoning: undefined, signal: controller.signal },
+				)
+				.result();
+
+			recordBtwUsage(ctx, thread.capturedSessionId, response, "summary");
+
+			if (activeThread !== thread) {
+				return;
+			}
+
+			if (response.stopReason === "aborted") {
+				setStatus("Summary cancelled.");
+				return;
+			}
+			if (response.stopReason === "error") {
+				const message = response.errorMessage || "Summary request failed.";
+				setStatus(`Summary failed: ${message}`);
+				notify(ctx, message, "error");
+				return;
+			}
+
+			const summary = extractText(response.content) || "(No summary generated)";
 			const message = `Summary of my BTW side conversation:\n\n${summary}`;
 			if (ctx.isIdle()) {
 				pi.sendUserMessage(message);
@@ -844,124 +786,140 @@ export default function btwExtension(pi: ExtensionAPI) {
 				pi.sendUserMessage(message, { deliverAs: "followUp" });
 			}
 
-			await resetThread(ctx);
+			closeOverlay();
 			notify(ctx, "Injected BTW summary into main chat.", "info");
 		} catch (error) {
-			notify(ctx, error instanceof Error ? error.message : String(error), "error");
-		}
-	}
-
-	async function closeOverlayFlow(ctx: ExtensionContext | ExtensionCommandContext): Promise<void> {
-		dismissOverlay();
-		if (!ctx.hasUI) {
-			return;
-		}
-
-		if (thread.length === 0) {
-			return;
-		}
-
-		const choice = await ctx.ui.select("Close BTW:", ["Keep side thread", "Inject summary into main chat"]);
-		if (choice === "Inject summary into main chat") {
-			await injectSummaryIntoMain(ctx);
-		}
-	}
-
-	async function runBtwPrompt(ctx: ExtensionCommandContext, question: string): Promise<void> {
-		const model = ctx.model;
-		if (!model) {
-			setOverlayStatus("No active model selected.");
-			notify(ctx, "No active model selected.", "error");
-			return;
-		}
-
-		const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
-		if (auth.ok === false) {
-			const message = auth.error;
-			setOverlayStatus(message);
-			notify(ctx, message, "error");
-			return;
-		}
-
-		if (sideBusy) {
-			notify(ctx, "BTW is still processing the previous message.", "warning");
-			return;
-		}
-
-		const side = await ensureSideSession(ctx);
-		if (!side) {
-			notify(ctx, "Unable to create BTW side session.", "error");
-			return;
-		}
-
-		sideBusy = true;
-		pendingQuestion = question;
-		pendingAnswer = "";
-		pendingError = null;
-		pendingToolCalls = [];
-		setOverlayStatus("Streaming side response...");
-		syncOverlay();
-
-		try {
-			await side.session.prompt(question, { source: "extension" });
-			const response = getLastAssistantMessage(side.session);
-			if (!response) {
-				throw new Error("BTW request finished without a response.");
+			if (activeThread !== thread) {
+				return;
 			}
-			if (response.stopReason === "aborted") {
-				throw new Error("BTW request aborted.");
+			if (controller.signal.aborted) {
+				setStatus("Summary cancelled.");
+				return;
 			}
-			if (response.stopReason === "error") {
-				throw new Error(response.errorMessage || "BTW request failed.");
-			}
-
-			const answer = extractText(response.content) || "(No text response)";
-			pendingAnswer = answer;
-			const details: BtwDetails = {
-				question,
-				answer,
-				timestamp: Date.now(),
-				provider: model.provider,
-				model: model.id,
-				thinkingLevel: pi.getThinkingLevel() as SessionThinkingLevel,
-				usage: response.usage,
-			};
-			thread.push(details);
-			pi.appendEntry(BTW_ENTRY_TYPE, details);
-
-			pendingQuestion = null;
-			pendingAnswer = "";
-			pendingToolCalls = [];
-			setOverlayStatus("Ready for the next side question.");
-		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
-			pendingError = message;
-			setOverlayStatus("BTW request failed.");
+			setStatus(`Summary failed: ${message}`);
 			notify(ctx, message, "error");
 		} finally {
-			sideBusy = false;
-			syncOverlay();
+			if (activeAbort === controller) {
+				activeAbort = null;
+			}
+			if (activeThread === thread) {
+				busyMode = "idle";
+				requestRender();
+			}
 		}
 	}
 
-	async function submitFromOverlay(ctx: ExtensionContext | ExtensionCommandContext, rawValue: string): Promise<void> {
-		const question = rawValue.trim();
-		if (!question) {
-			setOverlayStatus("Enter a question first.");
+	function resetCurrentThread(): void {
+		const overlay = activeOverlay;
+		if (!overlay || overlay.closed) {
+			return;
+		}
+		abortActiveRequest();
+		busyMode = "idle";
+		activeThread = createSnapshotThread(overlay.ctx);
+		overlay.component?.clearExitConfirm();
+		overlay.component?.scrollToBottom();
+		setStatus("Fresh snapshot ready.");
+	}
+
+	function openOverlay(ctx: ExtensionCommandContext, initialQuestion?: string): void {
+		if (activeOverlay && !activeOverlay.closed) {
+			activeOverlay.ctx = ctx;
+			activeOverlay.handle?.setHidden(false);
+			activeOverlay.handle?.focus();
+			if (initialQuestion) {
+				if (busyMode === "idle") {
+					void sendQuestion(initialQuestion);
+				} else {
+					activeOverlay.component?.setDraft(initialQuestion);
+					setStatus("Still streaming — draft placed in editor.");
+				}
+			}
 			return;
 		}
 
-		setOverlayDraft("");
-		if (!("waitForIdle" in ctx)) {
-			setOverlayStatus("BTW submit requires command context. Re-open with /btw.");
-			return;
-		}
+		activeThread = createSnapshotThread(ctx);
+		busyMode = "idle";
+		statusText = "Ready";
 
-		await runBtwPrompt(ctx, question);
+		const overlayState: OverlayState = { ctx, closed: false };
+		activeOverlay = overlayState;
+
+		void ctx.ui
+			.custom<void>(
+				async (tui, theme, keybindings, done) => {
+					overlayState.tui = tui;
+					overlayState.done = () => done();
+
+					const component = new BtwOverlay(tui, theme, keybindings, {
+						getHeaderRight: () => {
+							const model = overlayState.ctx.model;
+							if (!model) return "no model";
+							const reasoning = clampThinkingLevel(model, "low");
+							return reasoning === "off" ? model.id : `${model.id} · ${reasoning}`;
+						},
+						getTranscript: (width, t) => getTranscriptLines(width, t),
+						getStatus: () => statusText,
+						getBusyMode: () => busyMode,
+						hasTurns: () => (activeThread?.turns.length ?? 0) > 0,
+						onSubmitQuestion: (question) => {
+							void sendQuestion(question);
+						},
+						onAbort: () => {
+							abortActiveRequest();
+						},
+						onReset: () => {
+							resetCurrentThread();
+						},
+						onDiscard: () => {
+							closeOverlay();
+						},
+						onInject: () => {
+							void summarizeAndInject();
+						},
+					});
+
+					component.focused = true;
+					overlayState.component = component;
+
+					if (overlayState.closed) {
+						done();
+					} else if (initialQuestion) {
+						void sendQuestion(initialQuestion);
+					}
+
+					return component;
+				},
+				{
+					overlay: true,
+					overlayOptions: {
+						width: "82%",
+						minWidth: 64,
+						maxHeight: "80%",
+						anchor: "center",
+						margin: { top: 1, bottom: 1, left: 2, right: 2 },
+					},
+					onHandle: (handle) => {
+						overlayState.handle = handle;
+						if (overlayState.closed) {
+							overlayState.done?.();
+							return;
+						}
+						handle.focus();
+					},
+				},
+			)
+			.catch((error) => {
+				if (activeOverlay === overlayState) {
+					closeOverlay();
+				}
+				notify(ctx, error instanceof Error ? error.message : String(error), "error");
+			});
 	}
 
 	pi.registerCommand("btw", {
-		description: "Open a BTW side-chat popover. `/btw <text>` asks immediately, `/btw` opens the side thread.",
+		description: "Open an ephemeral BTW side chat. `/btw <question>` asks immediately.",
 		handler: async (args, ctx) => {
 			if (ctx.mode !== "tui") {
 				notify(ctx, "/btw requires interactive TUI mode.", "error");
@@ -969,47 +927,19 @@ export default function btwExtension(pi: ExtensionAPI) {
 			}
 
 			const question = (args ?? "").trim();
-
-			if (!question) {
-				if (thread.length > 0) {
-					const choice = await ctx.ui.select("BTW side chat:", [
-						"Continue previous conversation",
-						"Start fresh",
-					]);
-					if (choice === "Continue previous conversation") {
-						// Dispose session so it's recreated with fresh main context on next submit
-						await disposeSideSession();
-						setOverlayStatus("Continuing BTW thread.");
-						await ensureOverlay(ctx);
-					} else if (choice === "Start fresh") {
-						await resetThread(ctx, true);
-						setOverlayStatus("Ready");
-						await ensureOverlay(ctx);
-					}
-					// undefined = user cancelled (Esc), do nothing
-				} else {
-					await resetThread(ctx, true);
-					setOverlayStatus("Ready");
-					await ensureOverlay(ctx);
-				}
-				return;
-			}
-
-			await ensureOverlay(ctx);
-			await runBtwPrompt(ctx, question);
+			openOverlay(ctx, question || undefined);
 		},
 	});
 
-	pi.on("session_start", async (_event, ctx) => {
-		await restoreThread(ctx);
+	pi.on("session_start", async () => {
+		closeOverlay();
 	});
 
-	pi.on("session_tree", async (_event, ctx) => {
-		await restoreThread(ctx);
+	pi.on("session_tree", async () => {
+		closeOverlay();
 	});
 
 	pi.on("session_shutdown", async () => {
-		await disposeSideSession();
-		dismissOverlay();
+		closeOverlay();
 	});
 }

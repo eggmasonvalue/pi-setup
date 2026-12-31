@@ -1,38 +1,42 @@
 # BTW Side Chat
 
-`/btw` opens a floating side-channel chat popover backed by an ephemeral in-memory agent session that inherits the current main conversation's context. Use it for side questions, quick explorations, or planning without polluting the main session transcript.
+`/btw` opens a floating, ephemeral side-channel chat overlay while the main task is idle or running. It snapshots the active main conversation once on open, runs with `low` reasoning and no tools via `ctx.modelRegistry.streamSimple()`, never writes to the main session JSONL, and discards the thread on close.
 
 Implemented in [`extensions/btw.ts`](../../extensions/btw.ts).
 
 ## Usage
 
-- `/btw <question>` — opens the overlay and immediately sends `<question>` to the side session.
-- `/btw` — opens the overlay. If a side thread already exists on the current branch, prompts to either **Continue previous conversation** or **Start fresh**.
+- `/btw <question>` — opens the overlay with a fresh snapshot of the main conversation and sends `<question>` immediately.
+- `/btw` — opens an empty ephemeral overlay ready for questions and follow-ups.
+
+Closing the overlay discards that BTW thread. Running `/btw` again later opens a new thread with a fresh snapshot of the main conversation.
 
 ### Controls inside the overlay
 
 | Key | Action |
 |---|---|
-| `Enter` | Submit question |
-| `Esc` | Close overlay (if a thread exists, offers **Keep side thread** or **Inject summary into main chat**) |
-| `↑` / `↓` | Scroll transcript by 1 line |
-| `PgUp` / `PgDn` | Scroll transcript by 1 page |
-| `Home` / `End` | Jump to top / bottom of transcript |
+| `Enter` | Submit question / follow-up (disabled while streaming so your draft is preserved) |
+| `Shift+Enter` | Insert newline |
+| `Esc` | Abort in-flight response/summary; when idle, closes immediately (if empty) or opens the inline exit bar |
+| `Ctrl+L` | Clear the BTW thread and take a fresh main-conversation snapshot |
+| `PgUp` / `PgDn`, `Alt+↑` / `Alt+↓`, mouse wheel | Scroll transcript (`↑` / `↓` also scroll when the editor is empty) |
+
+### Inline exit options (when the thread has messages)
+
+Pressing `Esc` while idle with at least one completed turn shows an inline exit bar inside the overlay (no separate modal):
+
+- **`Esc` / `Enter` / `d`** — discard the side thread and close immediately (so double-`Esc` dismisses fast).
+- **`i` / `s`** — summarize the side thread and inject it into the main chat (`followUp` if the main task is running, immediate otherwise), then close.
+- **`c` / `Backspace`** — cancel exit and keep chatting.
 
 ## How it works
 
-### Context seeding
+### Context snapshot & prompt-cache reuse
 
-When the first side question is sent (or after switching models / continuing a thread), `btw.ts` constructs an in-memory `SessionManager` preloaded with the main session's header and active branch (`ctx.sessionManager.getBranch()`), appends any prior BTW Q&A pairs, and passes it to `createAgentSession()`. The side session receives `read`, `bash`, `edit`, and `write` tools, uses the currently active model and thinking level, and appends a short BTW role prompt.
+When `/btw` opens (or on `Ctrl+L`), `btw.ts` calls `convertToLlm(ctx.sessionManager.buildSessionProjection().messages)` once and pairs it with `ctx.getSystemPrompt()` plus a short read-only side-channel addendum. Every follow-up in that overlay reuses the exact same base prefix and prior `AssistantMessage` turns for warm prompt-cache hits.
 
-### Branch-local persistence
+### Ephemeral lifecycle & usage auditing
 
-BTW turns never enter the main LLM context directly. Instead:
-
-- Each completed Q&A pair is appended as a custom entry (`btw-thread-entry`) on the active branch.
-- Starting fresh or injecting a summary appends a `btw-thread-reset` marker.
-- On `session_start` and `session_tree` (e.g. after `/resume` or `/tree`), the thread is reconstructed from custom entries after the latest reset on the active branch.
-
-### Handoff back to main chat
-
-Choosing **Inject summary into main chat** on close calls `ctx.modelRegistry.streamSimple()` directly with a handoff-summary prompt, sends the resulting summary to the main session via `pi.sendUserMessage()` (immediately when idle, or as a `followUp` while streaming), and resets the side thread.
+- No custom entries (`btw-thread-entry` / `btw-thread-reset`) are written to the main session file.
+- Every BTW turn and optional summary records token/cost usage via `pi.appendUsage({ kind: "btw", ... })`.
+- Switching/forking/reloading sessions (`session_start`), navigating trees (`session_tree`), or shutting down (`session_shutdown`) aborts any active request and closes the overlay cleanly.
