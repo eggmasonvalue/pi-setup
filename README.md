@@ -69,7 +69,7 @@ agent-browser --version
 
 ## Optional: quickly creating a Pi subset
 
-A subset is a convenient way to give a particular kind of session a deliberately smaller resource set. The example below is a work subset: it allows only skills from the current repository, keeps a few explicitly chosen utility extensions, and disables web search (`tavily-web.ts`) and the file-based todo/issue tracker (`todos.ts`). Copy it into `~/.bashrc`, then change the allowlist and exclusions to create another subset quickly:
+A subset is a convenient way to give a particular kind of session a deliberately smaller resource set. The example below is a work subset: it allows only skills from the current repository, keeps the selected independent packages (`pi-context-inspector`, `pi-subagent`, `pi-bitter-memory`), and disables web search (`tavily-web.ts`), the file-based todo/issue tracker (`todos.ts`), and the startup logo (`logo.ts`). Copy it into `~/.bashrc`, then change the allowlist and exclusions to create another subset quickly:
 
 ```bash
 pi-work() {
@@ -80,18 +80,22 @@ pi-work() {
 
   root="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 
-  # Keep pi-setup extensions except the work-excluded ones.
+  # Keep every pi-setup extension except the explicitly excluded ones.
   for ext in "$agent/git/github.com/eggmasonvalue/pi-setup/extensions/"*.ts; do
-    [[ "$(basename "$ext")" != "tavily-web.ts" && "$(basename "$ext")" != "todos.ts" ]] &&
-      args+=(--extension "$ext")
+    [[ -f "$ext" ]] || continue
+    case "$(basename "$ext")" in
+      tavily-web.ts|todos.ts|logo.ts) ;;
+      *) args+=(--extension "$ext") ;;
+    esac
   done
 
   # Keep selected independently-installed extensions.
-  [[ -f "$agent/git/github.com/eggmasonvalue/pi-context-inspector/extensions/system-context.ts" ]] &&
-    args+=(--extension "$agent/git/github.com/eggmasonvalue/pi-context-inspector/extensions/system-context.ts")
-
-  [[ -f "$agent/git/github.com/trefeon/pi-freeflow/extensions/index.ts" ]] &&
-    args+=(--extension "$agent/git/github.com/trefeon/pi-freeflow/extensions/index.ts")
+  for ext in \
+    "$agent/git/github.com/eggmasonvalue/pi-context-inspector/extensions/system-context.ts" \
+    "$agent/git/github.com/eggmasonvalue/pi-subagent/extensions/subagent/index.ts" \
+    "$agent/git/github.com/eggmasonvalue/pi-bitter-memory/extensions/bitter-memory/index.ts"; do
+    [[ -f "$ext" ]] && args+=(--extension "$ext")
+  done
 
   # Re-enable work-repository skills only.
   [[ -d "$root/.agents/skills" ]] && args+=(--skill "$root/.agents/skills")
@@ -103,16 +107,7 @@ pi-work() {
 alias piw=pi-work
 ```
 
-This is intentionally a copy-paste recipe rather than a bootstrap feature: subsets are personal, machine-local policies, while the normal setup remains the complete repository configuration. The function is structured as an explicit allowlist:
-
-- `--no-skills --no-extensions` establishes a clean baseline instead of inheriting whatever is installed globally.
-- `git rev-parse` scopes repository-local skills to the project from which Pi is launched, with `pwd` as a fallback outside a Git checkout.
-- The extension loop starts with the repository's extensions, then excludes capabilities that should not be present in this subset. To make a different subset, edit this condition.
-- Independent extensions are added one at a time and only when their files exist, so the function remains portable across machines with different installed packages.
-- Skills are added only from the current repository's `.agents/skills` and `.pi/skills` directories; no global skill tree is re-enabled.
-- `command pi` avoids recursively invoking the shell function itself and preserves all arguments passed to `piw`.
-
-Reload the shell after adding or changing it, for example with `source ~/.bashrc`.
+Subsets are intentionally machine-local copy-paste recipes rather than a bootstrap feature; reload your shell (`source ~/.bashrc`) after editing.
 
 ## Verify
 
