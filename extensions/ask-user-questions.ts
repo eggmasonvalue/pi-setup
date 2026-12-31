@@ -1,12 +1,14 @@
 import { StringEnum } from "@earendil-works/pi-ai";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, KeybindingsManager, Theme, ToolRenderContext } from "@earendil-works/pi-coding-agent";
 import {
+	type Component,
 	type Focusable,
 	Input,
 	Key,
 	matchesKey,
 	Text,
 	truncateToWidth,
+	type TUI,
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
@@ -43,7 +45,6 @@ interface Answer {
 	answer: string | string[];
 	note?: string;
 	cancelled: boolean;
-	noteCancelled?: boolean;
 }
 
 interface AskUserQuestionsDetails {
@@ -52,8 +53,6 @@ interface AskUserQuestionsDetails {
 	allAnswered: boolean;
 	skippedCount: number;
 	notesProvidedCount: number;
-	noteSkippedCount: number;
-	reviewCancelled: boolean;
 	cancelled: boolean;
 	cancelledAtIndex: number;
 }
@@ -75,16 +74,16 @@ function isRequired(q: Question): boolean {
 	return q.required !== false;
 }
 
-function getOptionsForQuestion(q: Question): Array<{ label: string; value: string }> {
-	if (q.type === "select" || q.type === "multiselect") {
-		return (q.options ?? []).map((opt) => ({ label: opt, value: opt }));
-	}
-	return [];
+function answerMissing(q: Question, draft: Draft): boolean {
+	if (!isRequired(q)) return false;
+	if (q.type === "inline") return draft.answerText.trim().length === 0;
+	if (q.type === "select") return draft.selectedIndex === null;
+	if (q.type === "multiselect") return draft.selectedIndices.length === 0;
+	return true;
 }
 
 function materializeAnswer(q: Question, draft: Draft): Answer {
 	const note = draft.noteText.trim();
-
 	let answer: string | string[] = "[skipped]";
 	let cancelled = true;
 
@@ -128,8 +127,534 @@ function materializeAnswer(q: Question, draft: Draft): Answer {
 		answer,
 		note: note.length > 0 ? note : undefined,
 		cancelled,
-		noteCancelled: note.length === 0,
 	};
+}
+
+function reuseText(context: ToolRenderContext, content: string): Text {
+	const component = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
+	component.setText(content);
+	return component;
+}
+
+class QuestionsComponent implements Component, Focusable {
+	private readonly drafts: Draft[];
+	private readonly optionCursor: number[];
+	private currentIndex = 0;
+	private focus: "answer" | "note" = "answer";
+	private componentFocused = false;
+	private cachedWidth: number | undefined;
+	private cachedLines: string[] | undefined;
+	private statusLine: { text: string; level: "info" | "warning" } | null = null;
+
+	private activeInput: Input | null = null;
+	private inputBinding: { questionIndex: number; field: "answer" | "note" } | null = null;
+	private inputActionHandled = false;
+	private finished = false;
+	private readonly onAbort?: () => void;
+
+	constructor(
+		private readonly tui: TUI,
+		private readonly theme: Theme,
+		private readonly kb: KeybindingsManager,
+		private readonly done: (result: UIResult) => void,
+		private readonly title: string,
+		private readonly description: string | undefined,
+		private readonly items: Question[],
+		private readonly signal: AbortSignal | undefined,
+	) {
+		this.drafts = items.map(() => ({
+			answerText: "",
+			noteText: "",
+			selectedIndex: null,
+			selectedIndices: [],
+		}));
+		this.optionCursor = items.map(() => 0);
+
+		if (signal) {
+			this.onAbort = () => this.cancel();
+			if (signal.aborted) {
+				this.cancel();
+			} else {
+				signal.addEventListener("abort", this.onAbort, { once: true });
+			}
+		}
+
+		this.bindInput();
+	}
+
+	get focused(): boolean {
+		return this.componentFocused;
+	}
+
+	set focused(value: boolean) {
+		this.componentFocused = value;
+		if (this.activeInput) this.activeInput.focused = value;
+	}
+
+	dispose(): void {
+		if (this.signal && this.onAbort) {
+			this.signal.removeEventListener("abort", this.onAbort);
+		}
+	}
+
+	invalidate(): void {
+		this.cachedWidth = undefined;
+		this.cachedLines = undefined;
+		// Rebuild activeInput so theme changes refresh baked prompt ANSI colors.
+		if (this.inputBinding) {
+			this.saveInputToDraft();
+			const binding = this.inputBinding;
+			this.inputBinding = null;
+			this.activeInput = null;
+			this.createInputFor(binding);
+		}
+	}
+
+	private refresh(): void {
+		this.cachedWidth = undefined;
+		this.cachedLines = undefined;
+		this.tui.requestRender();
+	}
+
+	private desiredBinding(): { questionIndex: number; field: "answer" | "note" } | null {
+		const q = this.items[this.currentIndex]!;
+		if (this.focus === "note") return { questionIndex: this.currentIndex, field: "note" };
+		if (q.type === "inline") return { questionIndex: this.currentIndex, field: "answer" };
+		return null;
+	}
+
+	private saveInputToDraft(): void {
+		if (!this.inputBinding || !this.activeInput) return;
+		const text = this.activeInput.getValue();
+		const draft = this.drafts[this.inputBinding.questionIndex]!;
+		if (this.inputBinding.field === "answer") {
+			draft.answerText = text;
+		} else {
+			draft.noteText = text;
+		}
+	}
+
+	private createInputFor(binding: { questionIndex: number; field: "answer" | "note" }): void {
+		const q = this.items[binding.questionIndex]!;
+		const draft = this.drafts[binding.questionIndex]!;
+		const isNote = binding.field === "note";
+		const nextText = isNote ? draft.noteText : draft.answerText;
+		const input = new Input({
+			prompt: isNote ? this.theme.fg("accent", this.theme.bold("Note: ")) : this.theme.fg("accent", "▸ "),
+			placeholder: isNote
+				? (q.notePlaceholder ?? q.notePrompt ?? "(optional)")
+				: (q.placeholder ?? "Type your answer..."),
+			placeholderStyle: (t) => this.theme.fg("dim", t),
+		});
+		input.setValue(nextText);
+		input.focused = this.componentFocused;
+		input.onSubmit = () => {
+			this.inputActionHandled = true;
+			this.advanceOrSubmit();
+		};
+		input.onEscape = () => {
+			this.inputActionHandled = true;
+			this.cancel();
+		};
+		this.inputBinding = binding;
+		this.activeInput = input;
+	}
+
+	private bindInput(): void {
+		const target = this.desiredBinding();
+		const isSameBinding =
+			target &&
+			this.inputBinding &&
+			target.questionIndex === this.inputBinding.questionIndex &&
+			target.field === this.inputBinding.field;
+
+		if (!isSameBinding) {
+			this.saveInputToDraft();
+			if (target) {
+				this.createInputFor(target);
+			} else {
+				this.inputBinding = null;
+				this.activeInput = null;
+			}
+		} else if (this.activeInput) {
+			this.activeInput.focused = this.componentFocused;
+		}
+	}
+
+	private isComplete(index: number): boolean {
+		return !answerMissing(this.items[index]!, this.drafts[index]!);
+	}
+
+	private firstIncompleteIndex(): number {
+		for (let i = 0; i < this.items.length; i++) {
+			if (answerMissing(this.items[i]!, this.drafts[i]!)) return i;
+		}
+		return -1;
+	}
+
+	private materializeAllAnswers(): Answer[] {
+		return this.items.map((q, i) => materializeAnswer(q, this.drafts[i]!));
+	}
+
+	private finish(result: UIResult): void {
+		if (this.finished) return;
+		this.finished = true;
+		this.dispose();
+		this.done(result);
+	}
+
+	private cancel(): void {
+		this.saveInputToDraft();
+		this.finish({
+			cancelled: true,
+			cancelledAtIndex: this.currentIndex,
+			answers: this.materializeAllAnswers(),
+		});
+	}
+
+	private trySubmit(): void {
+		this.saveInputToDraft();
+		const missingIdx = this.firstIncompleteIndex();
+		if (missingIdx !== -1) {
+			this.currentIndex = missingIdx;
+			this.focus = "answer";
+			this.statusLine = {
+				level: "warning",
+				text: "Please complete all required answers before submit.",
+			};
+			this.bindInput();
+			this.refresh();
+			return;
+		}
+
+		this.finish({
+			cancelled: false,
+			cancelledAtIndex: -1,
+			answers: this.materializeAllAnswers(),
+		});
+	}
+
+	private advanceOrSubmit(): void {
+		this.saveInputToDraft();
+		const q = this.items[this.currentIndex]!;
+		if (answerMissing(q, this.drafts[this.currentIndex]!)) {
+			this.focus = "answer";
+			this.statusLine = {
+				level: "warning",
+				text:
+					q.type === "multiselect"
+						? "Select at least one option with Space (or 1-9)."
+						: "This question is required.",
+			};
+			this.bindInput();
+			this.refresh();
+			return;
+		}
+
+		if (this.currentIndex < this.items.length - 1) {
+			this.currentIndex += 1;
+			this.focus = "answer";
+			this.statusLine = null;
+			this.bindInput();
+			this.refresh();
+			return;
+		}
+
+		this.trySubmit();
+	}
+
+	private moveQuestion(delta: number): void {
+		this.saveInputToDraft();
+		const next = Math.max(0, Math.min(this.items.length - 1, this.currentIndex + delta));
+		if (next === this.currentIndex) return;
+		this.currentIndex = next;
+		this.focus = "answer";
+		this.statusLine = null;
+		this.bindInput();
+		this.refresh();
+	}
+
+	handleInput(data: string): void {
+		if (this.kb.matches(data, "tui.select.cancel")) {
+			this.cancel();
+			return;
+		}
+
+		// Ctrl+P / Ctrl+N always switch questions; Alt+Left / Alt+Right only when not in text input
+		// so word-navigation inside Input keeps working.
+		if (matchesKey(data, Key.ctrl("p")) || (!this.activeInput && matchesKey(data, Key.alt("left")))) {
+			this.moveQuestion(-1);
+			return;
+		}
+
+		if (matchesKey(data, Key.ctrl("n")) || (!this.activeInput && matchesKey(data, Key.alt("right")))) {
+			this.moveQuestion(1);
+			return;
+		}
+
+		if (matchesKey(data, Key.ctrl("s"))) {
+			this.trySubmit();
+			return;
+		}
+
+		if (this.kb.matches(data, "tui.input.tab") || matchesKey(data, Key.shift("tab"))) {
+			this.saveInputToDraft();
+			this.focus = this.focus === "answer" ? "note" : "answer";
+			this.statusLine = null;
+			this.bindInput();
+			this.refresh();
+			return;
+		}
+
+		const q = this.items[this.currentIndex]!;
+		const d = this.drafts[this.currentIndex]!;
+
+		if ((q.type === "select" || q.type === "multiselect") && this.focus === "answer") {
+			const options = q.options ?? [];
+			if (options.length === 0) {
+				this.statusLine = { level: "warning", text: "No options available for this question." };
+				this.refresh();
+				return;
+			}
+
+			if (this.kb.matches(data, "tui.select.up")) {
+				this.optionCursor[this.currentIndex] =
+					this.optionCursor[this.currentIndex]! <= 0 ? options.length - 1 : this.optionCursor[this.currentIndex]! - 1;
+				this.statusLine = null;
+				this.refresh();
+				return;
+			}
+
+			if (this.kb.matches(data, "tui.select.down")) {
+				this.optionCursor[this.currentIndex] = (this.optionCursor[this.currentIndex]! + 1) % options.length;
+				this.statusLine = null;
+				this.refresh();
+				return;
+			}
+
+			if (matchesKey(data, Key.space)) {
+				const cursor = this.optionCursor[this.currentIndex]!;
+				if (q.type === "multiselect") {
+					d.selectedIndices = d.selectedIndices.includes(cursor)
+						? d.selectedIndices.filter((idx) => idx !== cursor)
+						: [...d.selectedIndices, cursor].sort((a, b) => a - b);
+				} else {
+					d.selectedIndex = cursor;
+				}
+				this.statusLine = null;
+				this.refresh();
+				return;
+			}
+
+			if (this.kb.matches(data, "tui.select.confirm")) {
+				if (q.type === "select") {
+					d.selectedIndex = this.optionCursor[this.currentIndex]!;
+				}
+				this.advanceOrSubmit();
+				return;
+			}
+
+			if (/^[1-9]$/.test(data)) {
+				const idx = Number(data) - 1;
+				if (idx < options.length) {
+					this.optionCursor[this.currentIndex] = idx;
+					if (q.type === "multiselect") {
+						d.selectedIndices = d.selectedIndices.includes(idx)
+							? d.selectedIndices.filter((x) => x !== idx)
+							: [...d.selectedIndices, idx].sort((a, b) => a - b);
+					} else {
+						d.selectedIndex = idx;
+					}
+					this.statusLine = null;
+					this.refresh();
+					return;
+				}
+			}
+
+			if ((matchesKey(data, Key.backspace) || matchesKey(data, Key.delete)) && !isRequired(q)) {
+				if (q.type === "multiselect") d.selectedIndices = [];
+				else d.selectedIndex = null;
+				this.statusLine = null;
+				this.refresh();
+				return;
+			}
+
+			return;
+		}
+
+		if (this.activeInput) {
+			this.inputActionHandled = false;
+			this.activeInput.handleInput(data);
+			if (!this.inputActionHandled) {
+				this.saveInputToDraft();
+				this.statusLine = null;
+				this.refresh();
+			}
+		}
+	}
+
+	private questionLabel(q: Question, idx: number): string {
+		const raw = q.id?.trim() ? q.id.trim() : `Q${idx + 1}`;
+		return truncateToWidth(raw, 16, "");
+	}
+
+	private addWrappedWithPrefix(lines: string[], prefix: string, text: string, renderWidth: number): void {
+		const prefixWidth = visibleWidth(prefix);
+		if (prefixWidth >= renderWidth) {
+			lines.push(...wrapTextWithAnsi(`${prefix}${text}`, renderWidth));
+			return;
+		}
+
+		const wrapped = wrapTextWithAnsi(text, Math.max(1, renderWidth - prefixWidth));
+		const continuationPrefix = " ".repeat(prefixWidth);
+		for (let i = 0; i < wrapped.length; i++) {
+			lines.push(`${i === 0 ? prefix : continuationPrefix}${wrapped[i]}`);
+		}
+	}
+
+	private renderRule(width: number, left?: string, right?: string): string {
+		const dash = (n: number) => (n > 0 ? this.theme.fg("accent", "─".repeat(n)) : "");
+		if (!left && !right) return dash(width);
+
+		const rightPart = right ? ` ${right} ` : "";
+		const rightW = visibleWidth(rightPart);
+		const rightTail = right ? 1 : 0;
+		const leftLead = 1;
+
+		const maxLeftSpace = Math.max(0, width - leftLead - rightW - rightTail - 2);
+		const leftTrimmed = left && maxLeftSpace > 0 ? truncateToWidth(left, maxLeftSpace, "…") : "";
+		const leftPart = leftTrimmed ? ` ${leftTrimmed} ` : "";
+		const leftW = visibleWidth(leftPart);
+
+		const fill = Math.max(0, width - leftLead - leftW - rightW - rightTail);
+		return truncateToWidth(`${dash(leftLead)}${leftPart}${dash(fill)}${rightPart}${dash(rightTail)}`, width, "");
+	}
+
+	private renderActiveInputRow(renderWidth: number): string {
+		if (!this.activeInput) return "";
+		if (renderWidth <= 1) {
+			const [row] = this.activeInput.render(1);
+			return truncateToWidth(row ?? "", renderWidth, "");
+		}
+		const [row] = this.activeInput.render(renderWidth - 1);
+		return ` ${row ?? ""}`;
+	}
+
+	render(width: number): string[] {
+		if (this.cachedLines && this.cachedWidth === width) return this.cachedLines;
+
+		const renderWidth = Math.max(1, width);
+		const lines: string[] = [];
+		const q = this.items[this.currentIndex]!;
+		const d = this.drafts[this.currentIndex]!;
+
+		const progress =
+			this.items.length > 1 ? this.theme.fg("muted", `${this.currentIndex + 1}/${this.items.length}`) : undefined;
+		lines.push(this.renderRule(renderWidth, this.theme.fg("accent", this.theme.bold(this.title)), progress));
+
+		if (this.description) {
+			this.addWrappedWithPrefix(lines, " ", this.theme.fg("muted", this.description), renderWidth);
+		}
+
+		if (this.items.length > 1) {
+			const tabs: string[] = [];
+			for (let i = 0; i < this.items.length; i++) {
+				const item = this.items[i]!;
+				const active = i === this.currentIndex;
+				const complete = this.isComplete(i);
+				const token = ` ${complete ? "■" : "□"} ${this.questionLabel(item, i)} `;
+				const styled = active
+					? this.theme.bg("selectedBg", this.theme.fg("text", token))
+					: this.theme.fg(complete ? "success" : "muted", token);
+				tabs.push(styled);
+			}
+			this.addWrappedWithPrefix(lines, " ", tabs.join(" "), renderWidth);
+		}
+
+		if (this.description || this.items.length > 1) {
+			lines.push("");
+		}
+
+		const questionLine = isRequired(q)
+			? this.theme.fg("text", this.theme.bold(q.question))
+			: `${this.theme.fg("text", this.theme.bold(q.question))} ${this.theme.fg("dim", "[optional]")}`;
+		this.addWrappedWithPrefix(lines, " ", questionLine, renderWidth);
+
+		if (q.context) {
+			this.addWrappedWithPrefix(lines, "   ", this.theme.fg("muted", q.context), renderWidth);
+		}
+
+		if (q.type === "select" || q.type === "multiselect") {
+			const opts = q.options ?? [];
+			for (let i = 0; i < opts.length; i++) {
+				const label = opts[i]!;
+				const cursor = this.focus === "answer" && this.optionCursor[this.currentIndex] === i;
+				const selected = q.type === "multiselect" ? d.selectedIndices.includes(i) : d.selectedIndex === i;
+				const prefix = cursor ? this.theme.fg("accent", " ▸ ") : "   ";
+				const marker = q.type === "multiselect" ? (selected ? "☑" : "☐") : selected ? "●" : "○";
+				const color = cursor ? "accent" : selected ? "success" : "text";
+				this.addWrappedWithPrefix(lines, prefix, this.theme.fg(color, `${marker} ${i + 1}. ${label}`), renderWidth);
+			}
+		} else if (this.focus === "answer" && this.activeInput) {
+			lines.push(this.renderActiveInputRow(renderWidth));
+		} else {
+			const preview =
+				d.answerText.trim().length > 0
+					? this.theme.fg("text", d.answerText)
+					: this.theme.fg("dim", q.placeholder ?? "(no answer yet)");
+			lines.push(truncateToWidth(` ${this.theme.fg("muted", "▸ ")}${preview}`, renderWidth, "…"));
+		}
+
+		lines.push("");
+
+		if (this.focus === "note" && this.activeInput) {
+			lines.push(this.renderActiveInputRow(renderWidth));
+		} else {
+			const noteEmptyHint =
+				q.notePrompt || q.notePlaceholder
+					? `${q.notePrompt ?? q.notePlaceholder} (Tab)`
+					: "(optional — Tab to add)";
+			const noteBody =
+				d.noteText.trim().length > 0 ? this.theme.fg("text", d.noteText) : this.theme.fg("dim", noteEmptyHint);
+			lines.push(truncateToWidth(` ${this.theme.fg("muted", "Note: ")}${noteBody}`, renderWidth, "…"));
+		}
+
+		if (this.statusLine) {
+			this.addWrappedWithPrefix(
+				lines,
+				" ",
+				this.statusLine.level === "warning"
+					? this.theme.fg("warning", this.statusLine.text)
+					: this.theme.fg("muted", this.statusLine.text),
+				renderWidth,
+			);
+		}
+
+		const isLast = this.currentIndex === this.items.length - 1;
+		const multi = this.items.length > 1;
+		const enterLabel = isLast ? "Enter submit" : "Enter next";
+		const hints: string[] = [];
+
+		if (this.focus === "answer" && q.type === "select") {
+			hints.push(multi ? "↑↓ pick" : "↑↓/1-9 pick", "Space select", enterLabel, "Tab note");
+			if (!isRequired(q) && d.selectedIndex !== null) hints.push("Del clear");
+		} else if (this.focus === "answer" && q.type === "multiselect") {
+			hints.push("Space/1-9 toggle", enterLabel, "Tab note");
+			if (!isRequired(q) && d.selectedIndices.length > 0) hints.push("Del clear");
+		} else {
+			hints.push(enterLabel, this.focus === "note" ? "Tab answer" : "Tab note");
+		}
+
+		if (multi) hints.push("^P/^N");
+		if (!isLast) hints.push("^S submit");
+		hints.push(multi && !isLast ? "Esc" : "Esc cancel");
+
+		lines.push(this.renderRule(renderWidth, this.theme.fg("dim", hints.join(" • "))));
+
+		this.cachedWidth = width;
+		this.cachedLines = lines;
+		return lines;
+	}
 }
 
 export default function askUserQuestionsExtension(pi: ExtensionAPI) {
@@ -197,6 +722,7 @@ export default function askUserQuestionsExtension(pi: ExtensionAPI) {
 						}),
 					),
 				}),
+				{ minItems: 1 },
 			),
 			description: Type.Optional(
 				Type.String({
@@ -205,7 +731,7 @@ export default function askUserQuestionsExtension(pi: ExtensionAPI) {
 			),
 		}),
 
-		async execute(_toolCallId, params, _signal, onUpdate, ctx) {
+		async execute(_toolCallId, params, signal, onUpdate, ctx) {
 			const { title, questions, description } = params;
 			const items = questions as Question[];
 
@@ -222,8 +748,6 @@ export default function askUserQuestionsExtension(pi: ExtensionAPI) {
 						allAnswered: true,
 						skippedCount: 0,
 						notesProvidedCount: 0,
-						noteSkippedCount: 0,
-						reviewCancelled: false,
 						cancelled: false,
 						cancelledAtIndex: -1,
 					} satisfies AskUserQuestionsDetails,
@@ -236,6 +760,22 @@ export default function askUserQuestionsExtension(pi: ExtensionAPI) {
 				}
 			}
 
+			const effectiveSignal = signal ?? ctx.signal;
+			if (effectiveSignal?.aborted) {
+				return {
+					content: [{ type: "text", text: "Cancelled ask_user_questions." }],
+					details: {
+						title,
+						answers: [],
+						allAnswered: false,
+						skippedCount: items.length,
+						notesProvidedCount: 0,
+						cancelled: true,
+						cancelledAtIndex: 0,
+					} satisfies AskUserQuestionsDetails,
+				};
+			}
+
 			onUpdate?.({
 				content: [{ type: "text", text: `Collecting answers for: ${title}` }],
 				details: {
@@ -244,501 +784,14 @@ export default function askUserQuestionsExtension(pi: ExtensionAPI) {
 					allAnswered: false,
 					skippedCount: 0,
 					notesProvidedCount: 0,
-					noteSkippedCount: 0,
-					reviewCancelled: false,
 					cancelled: false,
 					cancelledAtIndex: -1,
 				} satisfies AskUserQuestionsDetails,
 			});
 
 			const result = await ctx.ui.custom<UIResult>(
-				(tui, theme, _kb, done) => {
-					const drafts: Draft[] = items.map(() => ({
-						answerText: "",
-						noteText: "",
-						selectedIndex: null,
-						selectedIndices: [],
-					}));
-
-					const optionCursor: number[] = items.map(() => 0);
-
-					let currentIndex = 0;
-					let focus: "answer" | "note" = "answer";
-					let componentFocused = false;
-					let cachedWidth: number | undefined;
-					let cachedLines: string[] | undefined;
-					let statusLine: { text: string; level: "info" | "warning" } | null = null;
-
-					let activeInput: Input | null = null;
-					let inputBinding: { questionIndex: number; field: "answer" | "note" } | null = null;
-					let inputActionHandled = false;
-
-					const desiredBinding = (): { questionIndex: number; field: "answer" | "note" } | null => {
-						const q = items[currentIndex]!;
-						if (focus === "note") return { questionIndex: currentIndex, field: "note" };
-						if (q.type === "inline") return { questionIndex: currentIndex, field: "answer" };
-						return null;
-					};
-
-					const saveInputToDraft = () => {
-						if (!inputBinding || !activeInput) return;
-						const text = activeInput.getValue();
-						const draft = drafts[inputBinding.questionIndex]!;
-						if (inputBinding.field === "answer") {
-							draft.answerText = text;
-						} else {
-							draft.noteText = text;
-						}
-					};
-
-					const invalidate = () => {
-						cachedWidth = undefined;
-						cachedLines = undefined;
-						activeInput?.invalidate();
-					};
-
-					const refresh = () => {
-						cachedWidth = undefined;
-						cachedLines = undefined;
-						tui.requestRender();
-					};
-
-					const questionLabel = (q: Question, idx: number): string => {
-						const raw = q.id?.trim() ? q.id.trim() : `Q${idx + 1}`;
-						return truncateToWidth(raw, 16, "");
-					};
-
-					const addWrappedWithPrefix = (lines: string[], prefix: string, text: string, renderWidth: number) => {
-						const prefixWidth = visibleWidth(prefix);
-						if (prefixWidth >= renderWidth) {
-							lines.push(...wrapTextWithAnsi(`${prefix}${text}`, renderWidth));
-							return;
-						}
-
-						const wrapped = wrapTextWithAnsi(text, Math.max(1, renderWidth - prefixWidth));
-						const continuationPrefix = " ".repeat(prefixWidth);
-						for (let i = 0; i < wrapped.length; i++) {
-							lines.push(`${i === 0 ? prefix : continuationPrefix}${wrapped[i]}`);
-						}
-					};
-
-					const renderRule = (width: number, left?: string, right?: string): string => {
-						const dash = (n: number) => (n > 0 ? theme.fg("accent", "─".repeat(n)) : "");
-						if (!left && !right) return dash(width);
-
-						const rightPart = right ? ` ${right} ` : "";
-						const rightW = visibleWidth(rightPart);
-						const rightTail = right ? 1 : 0;
-						const leftLead = 1;
-
-						const maxLeftSpace = Math.max(0, width - leftLead - rightW - rightTail - 2);
-						const leftTrimmed = left && maxLeftSpace > 0 ? truncateToWidth(left, maxLeftSpace, "…") : "";
-						const leftPart = leftTrimmed ? ` ${leftTrimmed} ` : "";
-						const leftW = visibleWidth(leftPart);
-
-						const fill = Math.max(0, width - leftLead - leftW - rightW - rightTail);
-						return truncateToWidth(`${dash(leftLead)}${leftPart}${dash(fill)}${rightPart}${dash(rightTail)}`, width, "");
-					};
-
-					const answerMissing = (q: Question, draft: Draft): boolean => {
-						if (q.type === "inline") {
-							return isRequired(q) && draft.answerText.trim().length === 0;
-						}
-						if (q.type === "select") {
-							return isRequired(q) && draft.selectedIndex === null;
-						}
-						if (q.type === "multiselect") {
-							return isRequired(q) && draft.selectedIndices.length === 0;
-						}
-						return true;
-					};
-
-					const isComplete = (index: number): boolean => !answerMissing(items[index]!, drafts[index]!);
-
-					const firstIncomplete = (): { index: number; focus: "answer" | "note" } | null => {
-						for (let i = 0; i < items.length; i++) {
-							if (answerMissing(items[i]!, drafts[i]!)) return { index: i, focus: "answer" };
-						}
-						return null;
-					};
-
-					const materializeAllAnswers = (): Answer[] => items.map((q, i) => materializeAnswer(q, drafts[i]!));
-
-					const cancel = () => {
-						saveInputToDraft();
-						done({
-							cancelled: true,
-							cancelledAtIndex: currentIndex,
-							answers: materializeAllAnswers(),
-						});
-					};
-
-					const trySubmit = () => {
-						saveInputToDraft();
-						const missing = firstIncomplete();
-						if (missing) {
-							currentIndex = missing.index;
-							focus = missing.focus;
-							statusLine = {
-								level: "warning",
-								text: "Please complete all required answers before submit.",
-							};
-							bindInput();
-							refresh();
-							return;
-						}
-
-						done({
-							cancelled: false,
-							cancelledAtIndex: -1,
-							answers: materializeAllAnswers(),
-						});
-					};
-
-					const advanceOrSubmit = () => {
-						saveInputToDraft();
-						const q = items[currentIndex]!;
-						if (answerMissing(q, drafts[currentIndex]!)) {
-							focus = "answer";
-							statusLine = {
-								level: "warning",
-								text:
-									q.type === "multiselect"
-										? "Select at least one option with Space (or 1-9)."
-										: "This question is required.",
-							};
-							bindInput();
-							refresh();
-							return;
-						}
-
-						if (currentIndex < items.length - 1) {
-							currentIndex += 1;
-							focus = "answer";
-							statusLine = null;
-							bindInput();
-							refresh();
-							return;
-						}
-
-						trySubmit();
-					};
-
-					const bindInput = () => {
-						const target = desiredBinding();
-
-						const isSameBinding =
-							target &&
-							inputBinding &&
-							target.questionIndex === inputBinding.questionIndex &&
-							target.field === inputBinding.field;
-
-						if (!isSameBinding) {
-							saveInputToDraft();
-							inputBinding = target;
-							if (inputBinding) {
-								const q = items[inputBinding.questionIndex]!;
-								const draft = drafts[inputBinding.questionIndex]!;
-								const isNote = inputBinding.field === "note";
-								const nextText = isNote ? draft.noteText : draft.answerText;
-								activeInput = new Input({
-									prompt: isNote ? theme.fg("accent", theme.bold("Note: ")) : theme.fg("accent", "▸ "),
-									placeholder: isNote
-										? (q.notePlaceholder ?? q.notePrompt ?? "(optional)")
-										: (q.placeholder ?? "Type your answer..."),
-									placeholderStyle: (t) => theme.fg("dim", t),
-								});
-								activeInput.setValue(nextText);
-								activeInput.onSubmit = () => {
-									inputActionHandled = true;
-									advanceOrSubmit();
-								};
-								activeInput.onEscape = () => {
-									inputActionHandled = true;
-									cancel();
-								};
-							} else {
-								activeInput = null;
-							}
-						}
-
-						if (activeInput) {
-							activeInput.focused = componentFocused;
-						}
-					};
-
-					const moveQuestion = (delta: number) => {
-						saveInputToDraft();
-						const next = Math.max(0, Math.min(items.length - 1, currentIndex + delta));
-						if (next === currentIndex) return;
-						currentIndex = next;
-						focus = "answer";
-						statusLine = null;
-						bindInput();
-						refresh();
-					};
-
-					bindInput();
-
-					const handleInput = (data: string) => {
-						if (matchesKey(data, Key.escape)) {
-							cancel();
-							return;
-						}
-
-						if (matchesKey(data, Key.alt("left")) || matchesKey(data, Key.ctrl("p"))) {
-							moveQuestion(-1);
-							return;
-						}
-
-						if (matchesKey(data, Key.alt("right")) || matchesKey(data, Key.ctrl("n"))) {
-							moveQuestion(1);
-							return;
-						}
-
-						if (matchesKey(data, Key.ctrl("s"))) {
-							trySubmit();
-							return;
-						}
-
-						if (matchesKey(data, Key.tab) || matchesKey(data, Key.shift("tab"))) {
-							saveInputToDraft();
-							focus = focus === "answer" ? "note" : "answer";
-							statusLine = null;
-							bindInput();
-							refresh();
-							return;
-						}
-
-						const q = items[currentIndex]!;
-						const d = drafts[currentIndex]!;
-
-						if ((q.type === "select" || q.type === "multiselect") && focus === "answer") {
-							const options = getOptionsForQuestion(q);
-							if (options.length === 0) {
-								statusLine = { level: "warning", text: "No options available for this question." };
-								refresh();
-								return;
-							}
-
-							if (matchesKey(data, Key.up)) {
-								optionCursor[currentIndex] =
-									optionCursor[currentIndex]! <= 0 ? options.length - 1 : optionCursor[currentIndex]! - 1;
-								statusLine = null;
-								refresh();
-								return;
-							}
-
-							if (matchesKey(data, Key.down)) {
-								optionCursor[currentIndex] = (optionCursor[currentIndex]! + 1) % options.length;
-								statusLine = null;
-								refresh();
-								return;
-							}
-
-							if (matchesKey(data, Key.space)) {
-								const cursor = optionCursor[currentIndex]!;
-								if (q.type === "multiselect") {
-									if (d.selectedIndices.includes(cursor)) {
-										d.selectedIndices = d.selectedIndices.filter((idx) => idx !== cursor);
-									} else {
-										d.selectedIndices = [...d.selectedIndices, cursor].sort((a, b) => a - b);
-									}
-								} else {
-									d.selectedIndex = cursor;
-								}
-								statusLine = null;
-								refresh();
-								return;
-							}
-
-							if (matchesKey(data, Key.enter)) {
-								if (q.type === "select") {
-									d.selectedIndex = optionCursor[currentIndex]!;
-								}
-								advanceOrSubmit();
-								return;
-							}
-
-							if (/^[1-9]$/.test(data)) {
-								const n = Number(data);
-								if (n <= options.length) {
-									const idx = n - 1;
-									optionCursor[currentIndex] = idx;
-									if (q.type === "multiselect") {
-										if (d.selectedIndices.includes(idx)) {
-											d.selectedIndices = d.selectedIndices.filter((x) => x !== idx);
-										} else {
-											d.selectedIndices = [...d.selectedIndices, idx].sort((a, b) => a - b);
-										}
-									} else {
-										d.selectedIndex = idx;
-									}
-									statusLine = null;
-									refresh();
-									return;
-								}
-							}
-
-							if ((matchesKey(data, Key.backspace) || matchesKey(data, Key.delete)) && !isRequired(q)) {
-								if (q.type === "multiselect") d.selectedIndices = [];
-								else d.selectedIndex = null;
-								statusLine = null;
-								refresh();
-								return;
-							}
-
-							return;
-						}
-
-						bindInput();
-						if (activeInput) {
-							inputActionHandled = false;
-							activeInput.handleInput(data);
-							if (!inputActionHandled) {
-								saveInputToDraft();
-								statusLine = null;
-								refresh();
-							}
-						}
-					};
-
-					const render = (width: number): string[] => {
-						if (cachedLines && cachedWidth === width) return cachedLines;
-
-						bindInput();
-
-						const renderWidth = Math.max(20, width);
-						const lines: string[] = [];
-						const q = items[currentIndex]!;
-						const d = drafts[currentIndex]!;
-
-						const progress = items.length > 1 ? theme.fg("muted", `${currentIndex + 1}/${items.length}`) : undefined;
-						lines.push(renderRule(renderWidth, theme.fg("accent", theme.bold(title)), progress));
-
-						if (description) {
-							addWrappedWithPrefix(lines, " ", theme.fg("muted", description), renderWidth);
-						}
-
-						if (items.length > 1) {
-							const tabs: string[] = [];
-							for (let i = 0; i < items.length; i++) {
-								const item = items[i]!;
-								const active = i === currentIndex;
-								const complete = isComplete(i);
-								const token = ` ${complete ? "■" : "□"} ${questionLabel(item, i)} `;
-								const styled = active
-									? theme.bg("selectedBg", theme.fg("text", token))
-									: theme.fg(complete ? "success" : "muted", token);
-								tabs.push(styled);
-							}
-							addWrappedWithPrefix(lines, " ", tabs.join(" "), renderWidth);
-						}
-
-						if (description || items.length > 1) {
-							lines.push("");
-						}
-
-						const questionLine = isRequired(q)
-							? theme.fg("text", theme.bold(q.question))
-							: `${theme.fg("text", theme.bold(q.question))} ${theme.fg("dim", "[optional]")}`;
-						addWrappedWithPrefix(lines, " ", questionLine, renderWidth);
-
-						if (q.context) {
-							addWrappedWithPrefix(lines, "   ", theme.fg("muted", q.context), renderWidth);
-						}
-
-						if (q.type === "select" || q.type === "multiselect") {
-							const opts = getOptionsForQuestion(q);
-							for (let i = 0; i < opts.length; i++) {
-								const opt = opts[i]!;
-								const cursor = focus === "answer" && optionCursor[currentIndex] === i;
-								const selected = q.type === "multiselect" ? d.selectedIndices.includes(i) : d.selectedIndex === i;
-								const prefix = cursor ? theme.fg("accent", " ▸ ") : "   ";
-								const marker = q.type === "multiselect" ? (selected ? "☑" : "☐") : selected ? "●" : "○";
-								const color = cursor ? "accent" : selected ? "success" : "text";
-								addWrappedWithPrefix(lines, prefix, theme.fg(color, `${marker} ${i + 1}. ${opt.label}`), renderWidth);
-							}
-						} else if (focus === "answer" && activeInput) {
-							const [row] = activeInput.render(Math.max(10, renderWidth - 1));
-							lines.push(` ${row ?? ""}`);
-						} else {
-							const preview =
-								d.answerText.trim().length > 0
-									? theme.fg("text", d.answerText)
-									: theme.fg("dim", q.placeholder ?? "(no answer yet)");
-							lines.push(truncateToWidth(` ${theme.fg("muted", "▸ ")}${preview}`, renderWidth, "…"));
-						}
-
-						lines.push("");
-
-						if (focus === "note" && activeInput) {
-							const [row] = activeInput.render(Math.max(10, renderWidth - 1));
-							lines.push(` ${row ?? ""}`);
-						} else {
-							const noteEmptyHint =
-								q.notePrompt || q.notePlaceholder
-									? `${q.notePrompt ?? q.notePlaceholder} (Tab)`
-									: "(optional — Tab to add)";
-							const noteBody =
-								d.noteText.trim().length > 0 ? theme.fg("text", d.noteText) : theme.fg("dim", noteEmptyHint);
-							lines.push(truncateToWidth(` ${theme.fg("muted", "Note: ")}${noteBody}`, renderWidth, "…"));
-						}
-
-						if (statusLine) {
-							addWrappedWithPrefix(
-								lines,
-								" ",
-								statusLine.level === "warning" ? theme.fg("warning", statusLine.text) : theme.fg("muted", statusLine.text),
-								renderWidth,
-							);
-						}
-
-						const isLast = currentIndex === items.length - 1;
-						const multi = items.length > 1;
-						const enterLabel = isLast ? "Enter submit" : "Enter next";
-						const hints: string[] = [];
-
-						if (focus === "answer" && q.type === "select") {
-							hints.push(multi ? "↑↓ pick" : "↑↓/1-9 pick", "Space select", enterLabel, "Tab note");
-							if (!isRequired(q) && d.selectedIndex !== null) hints.push("Del clear");
-						} else if (focus === "answer" && q.type === "multiselect") {
-							hints.push("Space/1-9 toggle", enterLabel, "Tab note");
-							if (!isRequired(q) && d.selectedIndices.length > 0) hints.push("Del clear");
-						} else {
-							hints.push(enterLabel, focus === "note" ? "Tab answer" : "Tab note");
-						}
-
-						if (multi) hints.push("^P/^N");
-						if (!isLast) hints.push("^S submit");
-						hints.push(multi && !isLast ? "Esc" : "Esc cancel");
-
-						lines.push(renderRule(renderWidth, theme.fg("dim", hints.join(" • "))));
-
-						cachedWidth = width;
-						cachedLines = lines;
-						return lines;
-					};
-
-					const component: Focusable & {
-						render: (width: number) => string[];
-						invalidate: () => void;
-						handleInput: (data: string) => void;
-					} = {
-						get focused() {
-							return componentFocused;
-						},
-						set focused(value: boolean) {
-							componentFocused = value;
-							if (activeInput) activeInput.focused = value;
-						},
-						render,
-						invalidate,
-						handleInput,
-					};
-
-					return component;
-				},
+				(tui, theme, kb, done) =>
+					new QuestionsComponent(tui, theme, kb, done, title, description, items, effectiveSignal),
 				{
 					blocked: { kind: "question", message: title },
 				},
@@ -753,8 +806,6 @@ export default function askUserQuestionsExtension(pi: ExtensionAPI) {
 						allAnswered: false,
 						skippedCount: result.answers.filter((a) => a.cancelled).length,
 						notesProvidedCount: result.answers.filter((a) => Boolean(a.note)).length,
-						noteSkippedCount: result.answers.filter((a) => a.noteCancelled).length,
-						reviewCancelled: false,
 						cancelled: true,
 						cancelledAtIndex: result.cancelledAtIndex,
 					} satisfies AskUserQuestionsDetails,
@@ -762,61 +813,56 @@ export default function askUserQuestionsExtension(pi: ExtensionAPI) {
 			}
 
 			const answers = result.answers;
-			const allAnswered = answers.every((a) => !a.cancelled);
-
-			const resultLines: string[] = [
-				`\n${"=".repeat(60)}`,
-				`Answers for: ${title}`,
-				`${"=".repeat(60)}`,
-			];
+			const resultLines: string[] = [`Answers for: ${title}`, ""];
 
 			for (const ans of answers) {
-				const marker = ans.cancelled ? "⊘" : "✓";
-				resultLines.push(`\n${marker} ${ans.question}`);
-				resultLines.push(`   Answer: ${Array.isArray(ans.answer) ? ans.answer.join(", ") : String(ans.answer)}`);
-				resultLines.push(`   Note: ${ans.note ? ans.note : "(none)"}`);
+				const formattedAnswer = Array.isArray(ans.answer)
+					? ans.answer.length > 0
+						? ans.answer.join(", ")
+						: "[skipped]"
+					: String(ans.answer);
+				resultLines.push(`- **${ans.question}** (\`${ans.id}\`)`);
+				resultLines.push(`  Answer: ${formattedAnswer}`);
+				if (ans.note) {
+					resultLines.push(`  Note: ${ans.note}`);
+				}
 			}
-
-			resultLines.push(`\n${"=".repeat(60)}`);
-			if (!allAnswered) resultLines.push("⚠ Submission ended with incomplete answers.");
-			resultLines.push("Use these answers + notes to inform your research/planning.");
 
 			return {
 				content: [{ type: "text", text: resultLines.join("\n") }],
 				details: {
 					title,
 					answers,
-					allAnswered,
-					skippedCount: answers.filter((a) => a.cancelled).length,
+					allAnswered: true,
+					skippedCount: 0,
 					notesProvidedCount: answers.filter((a) => Boolean(a.note)).length,
-					noteSkippedCount: answers.filter((a) => a.noteCancelled).length,
-					reviewCancelled: false,
 					cancelled: false,
 					cancelledAtIndex: -1,
 				} satisfies AskUserQuestionsDetails,
 			};
 		},
 
-		renderCall(args, theme) {
+		renderCall(args, theme, context) {
 			const title = typeof args.title === "string" ? args.title : "Questions";
 			const qs = Array.isArray(args.questions) ? args.questions : [];
 			let text = theme.fg("toolTitle", theme.bold("ask_user_questions "));
 			text += theme.fg("accent", title);
 			text += theme.fg("dim", ` (${qs.length} question${qs.length === 1 ? "" : "s"})`);
-			return new Text(text, 0, 0);
+			return reuseText(context, text);
 		},
 
 		renderResult(result, { expanded, isPartial }, theme, context) {
 			if (isPartial) {
-				return new Text(theme.fg("warning", "Waiting for user answers..."), 0, 0);
+				return reuseText(context, theme.fg("warning", "Waiting for user answers..."));
 			}
 			const details = result.details as AskUserQuestionsDetails | undefined;
 			if (!details) {
 				const text = result.content[0];
-				return new Text(text?.type === "text" ? text.text : "", 0, 0);
+				const raw = text?.type === "text" ? text.text : "";
+				return reuseText(context, context.isError ? theme.fg("error", raw) : raw);
 			}
 			if (details.cancelled) {
-				return new Text(theme.fg("warning", "Cancelled"), 0, 0);
+				return reuseText(context, theme.fg("warning", "Cancelled"));
 			}
 
 			const answered = details.answers.filter((a) => !a.cancelled).length;
@@ -827,19 +873,23 @@ export default function askUserQuestionsExtension(pi: ExtensionAPI) {
 				if (details.answers.length > 0) {
 					header += ` ${theme.fg("dim", `(${context.keyHint("app.tools.expand", "to expand")})`)}`;
 				}
-				return new Text(header, 0, 0);
+				return reuseText(context, header);
 			}
 
 			const lines = [header];
 			for (const ans of details.answers) {
 				const marker = ans.cancelled ? theme.fg("dim", "⊘") : theme.fg("success", "✓");
-				const formattedAnswer = Array.isArray(ans.answer) ? ans.answer.join(", ") : ans.answer;
-				lines.push(`${marker} ${theme.fg("accent", ans.id)}: ${theme.fg("text", formattedAnswer)}`);
+				const formattedAnswer = Array.isArray(ans.answer)
+					? ans.answer.length > 0
+						? ans.answer.join(", ")
+						: "[skipped]"
+					: ans.answer;
+				lines.push(`${marker} ${theme.fg("accent", ans.question)}: ${theme.fg("text", formattedAnswer)}`);
 				if (ans.note) {
 					lines.push(`  ${theme.fg("muted", `Note: ${ans.note}`)}`);
 				}
 			}
-			return new Text(lines.join("\n"), 0, 0);
+			return reuseText(context, lines.join("\n"));
 		},
 	});
 }

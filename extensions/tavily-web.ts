@@ -1,5 +1,5 @@
 import { StringEnum } from "@earendil-works/pi-ai";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ToolRenderContext } from "@earendil-works/pi-coding-agent";
 import {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
@@ -7,25 +7,29 @@ import {
 	truncateHead,
 	type TruncationResult,
 } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
+import { Text, truncateToWidth } from "@earendil-works/pi-tui";
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { request as httpsRequest } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Type } from "typebox";
+import { type Static, Type } from "typebox";
 
 /**
  * Web search (`search_web`) and page extraction (`extract_web`) powered by Tavily.
  *
- * Requires `TAVILY_API_KEY` in the environment; otherwise notifies once at startup
+ * Requires `TAVILY_API_KEY` in the environment; otherwise notifies once on startup/reload
  * and leaves both tools unregistered. Includes a corporate-CA TLS retry fallback
  * that can be disabled via `TAVILY_DISABLE_INSECURE_TLS_FALLBACK=1`.
  */
+
+const SEARCH_TIMEOUT_MS = 30_000;
+const EXTRACT_TIMEOUT_MS = 60_000;
 
 interface TavilyResult {
 	title?: string;
 	url?: string;
 	content?: string;
+	raw_content?: string;
 	score?: number;
 	published_date?: string;
 }
@@ -41,6 +45,16 @@ interface TavilyFailedExtractResult {
 	error?: string;
 }
 
+interface SearchResultSummary {
+	title?: string;
+	url?: string;
+}
+
+interface ExtractResultSummary {
+	url?: string;
+	charCount: number;
+}
+
 interface ExtractWebDetails {
 	urls: string[];
 	query?: string;
@@ -52,7 +66,7 @@ interface ExtractWebDetails {
 	failedResults: TavilyFailedExtractResult[];
 	truncation?: TruncationResult;
 	fullOutputPath?: string;
-	results: TavilyExtractResult[];
+	results: ExtractResultSummary[];
 	insecureTlsFallbackUsed?: boolean;
 	warning?: string;
 }
@@ -69,7 +83,7 @@ interface SearchWebDetails {
 	resultCount: number;
 	truncation?: TruncationResult;
 	fullOutputPath?: string;
-	results: TavilyResult[];
+	results: SearchResultSummary[];
 	insecureTlsFallbackUsed?: boolean;
 	warning?: string;
 }
@@ -78,6 +92,16 @@ interface HttpJsonResponse {
 	status: number;
 	statusText: string;
 	bodyText: string;
+}
+
+function isAbortError(err: unknown): boolean {
+	return (err as { name?: string })?.name === "AbortError";
+}
+
+function makeAbortError(): Error {
+	const err = new Error("Request aborted");
+	err.name = "AbortError";
+	return err;
 }
 
 function buildErrorMessage(err: unknown): string {
@@ -110,8 +134,22 @@ async function postJsonOverHttps(
 	headers: Record<string, string>,
 	signal: AbortSignal | undefined,
 	rejectUnauthorized: boolean,
+	timeoutMs: number,
 ): Promise<HttpJsonResponse> {
+	if (signal?.aborted) {
+		throw makeAbortError();
+	}
+
+	const bodyBuffer = Buffer.from(JSON.stringify(payload), "utf8");
+
 	return await new Promise<HttpJsonResponse>((resolve, reject) => {
+		let settled = false;
+		const finish = (fn: () => void) => {
+			if (settled) return;
+			settled = true;
+			fn();
+		};
+
 		const req = httpsRequest(
 			{
 				protocol: url.protocol,
@@ -119,7 +157,10 @@ async function postJsonOverHttps(
 				port: url.port || (url.protocol === "https:" ? 443 : 80),
 				path: `${url.pathname}${url.search}`,
 				method: "POST",
-				headers,
+				headers: {
+					...headers,
+					"Content-Length": String(bodyBuffer.byteLength),
+				},
 				rejectUnauthorized,
 			},
 			(res) => {
@@ -127,34 +168,34 @@ async function postJsonOverHttps(
 				res.on("data", (chunk) => {
 					chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
 				});
+				res.on("error", (err) => finish(() => reject(err)));
 				res.on("end", () => {
 					const bodyText = Buffer.concat(chunks).toString("utf8");
-					resolve({
-						status: res.statusCode ?? 0,
-						statusText: res.statusMessage ?? "",
-						bodyText,
-					});
+					finish(() =>
+						resolve({
+							status: res.statusCode ?? 0,
+							statusText: res.statusMessage ?? "",
+							bodyText,
+						}),
+					);
 				});
 			},
 		);
 
-		req.on("error", reject);
+		req.setTimeout(timeoutMs, () => {
+			req.destroy(new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s`));
+		});
+		req.on("error", (err) => finish(() => reject(err)));
 
 		if (signal) {
 			const abortHandler = () => {
-				const err = new Error("Request aborted");
-				err.name = "AbortError";
-				req.destroy(err);
+				req.destroy(makeAbortError());
 			};
-			if (signal.aborted) {
-				abortHandler();
-			} else {
-				signal.addEventListener("abort", abortHandler, { once: true });
-				req.on("close", () => signal.removeEventListener("abort", abortHandler));
-			}
+			signal.addEventListener("abort", abortHandler, { once: true });
+			req.on("close", () => signal.removeEventListener("abort", abortHandler));
 		}
 
-		req.write(JSON.stringify(payload));
+		req.write(bodyBuffer);
 		req.end();
 	});
 }
@@ -164,6 +205,7 @@ async function postTavily<T>(
 	payload: Record<string, unknown>,
 	apiKey: string,
 	signal: AbortSignal | undefined,
+	timeoutMs: number,
 ): Promise<{ json: T; insecureTlsFallbackUsed: boolean; warning?: string }> {
 	const requestUrl = new URL(`https://api.tavily.com/${endpoint}`);
 	const headers = {
@@ -185,16 +227,16 @@ async function postTavily<T>(
 	};
 
 	try {
-		const response = await postJsonOverHttps(requestUrl, payload, headers, signal, true);
+		const response = await postJsonOverHttps(requestUrl, payload, headers, signal, true, timeoutMs);
 		return { json: parseResponse(response), insecureTlsFallbackUsed: false };
 	} catch (err: unknown) {
-		if ((err as { name?: string })?.name === "AbortError") throw err;
+		if (isAbortError(err)) throw err;
 		if (!isTlsCertError(err) || process.env.TAVILY_DISABLE_INSECURE_TLS_FALLBACK === "1") {
 			throw new Error(`Tavily request failed: ${buildErrorMessage(err)}`);
 		}
 
 		try {
-			const response = await postJsonOverHttps(requestUrl, payload, headers, signal, false);
+			const response = await postJsonOverHttps(requestUrl, payload, headers, signal, false, timeoutMs);
 			return {
 				json: parseResponse(response),
 				insecureTlsFallbackUsed: true,
@@ -202,6 +244,7 @@ async function postTavily<T>(
 					"TLS certificate verification failed in this runtime, so Tavily retried with certificate checks disabled for this request. Configure NODE_EXTRA_CA_CERTS with your corporate CA and remove this fallback.",
 			};
 		} catch (fallbackErr: unknown) {
+			if (isAbortError(fallbackErr)) throw fallbackErr;
 			throw new Error(
 				`Tavily request failed. TLS verification error detected and insecure fallback also failed. Primary: ${buildErrorMessage(err)} | Fallback: ${buildErrorMessage(fallbackErr)}`,
 			);
@@ -214,6 +257,39 @@ async function saveTruncatedOutput(prefix: string, fullText: string): Promise<st
 	const tempFile = join(tempDir, "full-output.txt");
 	await writeFile(tempFile, fullText, "utf8");
 	return tempFile;
+}
+
+async function finalizeOutput(
+	fullText: string,
+	tempPrefix: string,
+	warning?: string,
+): Promise<{ text: string; truncation?: TruncationResult; fullOutputPath?: string }> {
+	const truncation = truncateHead(fullText, {
+		maxLines: DEFAULT_MAX_LINES,
+		maxBytes: DEFAULT_MAX_BYTES,
+	});
+
+	let outputText = truncation.content;
+	let fullOutputPath: string | undefined;
+
+	if (truncation.truncated) {
+		fullOutputPath = await saveTruncatedOutput(tempPrefix, fullText);
+		outputText += `\n\n[Output truncated: showing ${truncation.outputLines} of ${truncation.totalLines} lines`;
+		outputText += ` (${formatSize(truncation.outputBytes)} of ${formatSize(truncation.totalBytes)}).`;
+		outputText += ` Full output saved to: ${fullOutputPath}]`;
+	}
+
+	return {
+		text: warning ? `${warning}\n\n${outputText}` : outputText,
+		truncation: truncation.truncated ? truncation : undefined,
+		fullOutputPath,
+	};
+}
+
+function reuseText(context: ToolRenderContext, content: string): Text {
+	const component = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
+	component.setText(content);
+	return component;
 }
 
 const ExtractParams = Type.Object({
@@ -247,6 +323,29 @@ const ExtractParams = Type.Object({
 			default: "markdown",
 		}),
 	),
+});
+
+const ExtractOutputSchema = Type.Object({
+	urls: Type.Array(Type.String()),
+	query: Type.Optional(Type.String()),
+	extractDepth: StringEnum(["basic", "advanced"] as const),
+	format: StringEnum(["markdown", "text"] as const),
+	elapsedMs: Type.Number(),
+	results: Type.Array(
+		Type.Object({
+			url: Type.Optional(Type.String()),
+			content: Type.Optional(Type.String()),
+		}),
+	),
+	failedResults: Type.Array(
+		Type.Object({
+			url: Type.Optional(Type.String()),
+			error: Type.Optional(Type.String()),
+		}),
+	),
+	truncated: Type.Boolean(),
+	fullOutputPath: Type.Optional(Type.String()),
+	warning: Type.Optional(Type.String()),
 });
 
 const SearchParams = Type.Object({
@@ -294,12 +393,34 @@ const SearchParams = Type.Object({
 	),
 });
 
+const SearchOutputSchema = Type.Object({
+	query: Type.String(),
+	depth: StringEnum(["basic", "advanced"] as const),
+	elapsedMs: Type.Number(),
+	results: Type.Array(
+		Type.Object({
+			title: Type.Optional(Type.String()),
+			url: Type.Optional(Type.String()),
+			content: Type.Optional(Type.String()),
+			rawContent: Type.Optional(Type.String()),
+			score: Type.Optional(Type.Number()),
+			publishedDate: Type.Optional(Type.String()),
+		}),
+	),
+	truncated: Type.Boolean(),
+	fullOutputPath: Type.Optional(Type.String()),
+	warning: Type.Optional(Type.String()),
+});
+
+type SearchOutput = Static<typeof SearchOutputSchema>;
+type ExtractOutput = Static<typeof ExtractOutputSchema>;
+
 export default function tavilyWebExtension(pi: ExtensionAPI) {
 	const apiKey = process.env.TAVILY_API_KEY;
 
 	if (!apiKey) {
-		pi.on("session_start", (_event, ctx) => {
-			if (ctx.hasUI) {
+		pi.on("session_start", (event, ctx) => {
+			if ((event.reason === "startup" || event.reason === "reload") && ctx.hasUI) {
 				ctx.ui.notify("search_web / extract_web disabled: TAVILY_API_KEY is not set.", "warning");
 			}
 		});
@@ -322,6 +443,7 @@ export default function tavilyWebExtension(pi: ExtensionAPI) {
 			openWorldHint: true,
 		},
 		parameters: SearchParams,
+		outputSchema: SearchOutputSchema,
 
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
 			const query = params.query.trim();
@@ -358,12 +480,30 @@ export default function tavilyWebExtension(pi: ExtensionAPI) {
 				body,
 				apiKey,
 				signal ?? ctx.signal,
+				SEARCH_TIMEOUT_MS,
 			);
 
 			const results = (response.json.results ?? []).slice(0, maxResults);
 			const elapsedMs = Date.now() - started;
 
+			const structuredResults: SearchOutput["results"] = results.map((r) => ({
+				...(r.title !== undefined ? { title: r.title } : {}),
+				...(r.url !== undefined ? { url: r.url } : {}),
+				...(r.content !== undefined ? { content: r.content } : {}),
+				...(includeRawContent && r.raw_content !== undefined ? { rawContent: r.raw_content } : {}),
+				...(typeof r.score === "number" ? { score: r.score } : {}),
+				...(r.published_date !== undefined ? { publishedDate: r.published_date } : {}),
+			}));
+
 			if (results.length === 0) {
+				const structuredContent: SearchOutput = {
+					query,
+					depth,
+					elapsedMs,
+					results: [],
+					truncated: false,
+					...(response.warning ? { warning: response.warning } : {}),
+				};
 				return {
 					content: [
 						{
@@ -371,6 +511,7 @@ export default function tavilyWebExtension(pi: ExtensionAPI) {
 							text: response.warning ? `${response.warning}\n\nNo web results found.` : "No web results found.",
 						},
 					],
+					structuredContent,
 					details: {
 						query,
 						maxResults,
@@ -400,14 +541,13 @@ export default function tavilyWebExtension(pi: ExtensionAPI) {
 				if (typeof r.score === "number") lines.push(`   Relevance: ${r.score.toFixed(3)}`);
 				if (r.published_date) lines.push(`   Published: ${r.published_date}`);
 				if (r.content) lines.push(`   Summary: ${r.content}`);
+				if (includeRawContent && r.raw_content) {
+					lines.push(`   Raw Content:\n${r.raw_content}`);
+				}
 				lines.push("");
 			});
 
-			const fullText = lines.join("\n");
-			const truncation = truncateHead(fullText, {
-				maxLines: DEFAULT_MAX_LINES,
-				maxBytes: DEFAULT_MAX_BYTES,
-			});
+			const finalized = await finalizeOutput(lines.join("\n"), "pi-search-web-", response.warning);
 
 			const details: SearchWebDetails = {
 				query,
@@ -419,58 +559,68 @@ export default function tavilyWebExtension(pi: ExtensionAPI) {
 				includeRawContent,
 				elapsedMs,
 				resultCount: results.length,
-				results,
+				results: results.map((r) => ({ title: r.title, url: r.url })),
+				truncation: finalized.truncation,
+				fullOutputPath: finalized.fullOutputPath,
 				insecureTlsFallbackUsed: response.insecureTlsFallbackUsed,
 				warning: response.warning,
 			};
 
-			let outputText = truncation.content;
-			if (truncation.truncated) {
-				const tempFile = await saveTruncatedOutput("pi-search-web-", fullText);
-				details.truncation = truncation;
-				details.fullOutputPath = tempFile;
-				outputText += `\n\n[Output truncated: showing ${truncation.outputLines} of ${truncation.totalLines} lines`;
-				outputText += ` (${formatSize(truncation.outputBytes)} of ${formatSize(truncation.totalBytes)}).`;
-				outputText += ` Full output saved to: ${tempFile}]`;
-			}
+			const structuredContent: SearchOutput = {
+				query,
+				depth,
+				elapsedMs,
+				results: structuredResults,
+				truncated: Boolean(finalized.truncation?.truncated),
+				...(finalized.fullOutputPath ? { fullOutputPath: finalized.fullOutputPath } : {}),
+				...(response.warning ? { warning: response.warning } : {}),
+			};
 
 			return {
-				content: [{ type: "text", text: response.warning ? `${response.warning}\n\n${outputText}` : outputText }],
+				content: [{ type: "text", text: finalized.text }],
+				structuredContent,
 				details,
 			};
 		},
 
-		renderCall(args, theme) {
+		renderCall(args, theme, context) {
 			const query = typeof args.query === "string" ? args.query : "";
 			const maxResults = typeof args.maxResults === "number" ? args.maxResults : 5;
 			let text = theme.fg("toolTitle", theme.bold("search_web "));
 			text += theme.fg("accent", `"${query}"`);
 			text += theme.fg("dim", ` (${maxResults} results)`);
-			return new Text(text, 0, 0);
+			return reuseText(context, text);
 		},
 
-		renderResult(result, { expanded, isPartial }, theme) {
-			if (isPartial) return new Text(theme.fg("warning", "Searching..."), 0, 0);
+		renderResult(result, { expanded, isPartial }, theme, context) {
+			if (isPartial) return reuseText(context, theme.fg("warning", "Searching..."));
 
 			const details = result.details as SearchWebDetails | undefined;
 			if (!details) {
 				const text = result.content[0];
-				return new Text(text?.type === "text" ? text.text : "", 0, 0);
+				const raw = text?.type === "text" ? text.text : "";
+				return reuseText(context, context.isError ? theme.fg("error", raw) : raw);
 			}
 
+			const durationMs = context.durationMs ?? details.elapsedMs;
 			if (details.resultCount === 0) {
-				return new Text(theme.fg("dim", "No results"), 0, 0);
+				let empty = theme.fg("dim", `No results in ${durationMs}ms`);
+				if (details.insecureTlsFallbackUsed) empty += theme.fg("warning", " (TLS fallback)");
+				return reuseText(context, empty);
 			}
 
 			let header = theme.fg("success", `${details.resultCount} result(s)`);
-			header += theme.fg("dim", ` in ${details.elapsedMs}ms`);
+			header += theme.fg("dim", ` in ${durationMs}ms`);
 			if (details.truncation?.truncated) header += theme.fg("warning", " (truncated)");
 			if (details.insecureTlsFallbackUsed) header += theme.fg("warning", " (TLS fallback)");
 
-			if (!expanded) return new Text(header, 0, 0);
+			if (!expanded) {
+				header += ` ${theme.fg("dim", `(${context.keyHint("app.tools.expand", "to expand")})`)}`;
+				return reuseText(context, header);
+			}
 
 			const lines = [header, ""];
-			details.results.slice(0, 5).forEach((r, i) => {
+			details.results.forEach((r, i) => {
 				lines.push(`${theme.fg("accent", `${i + 1}.`)} ${r.title || "(no title)"}`);
 				if (r.url) lines.push(theme.fg("dim", `   ${r.url}`));
 			});
@@ -479,7 +629,7 @@ export default function tavilyWebExtension(pi: ExtensionAPI) {
 				lines.push(theme.fg("dim", `Full output: ${details.fullOutputPath}`));
 			}
 
-			return new Text(lines.join("\n"), 0, 0);
+			return reuseText(context, lines.join("\n"));
 		},
 	});
 
@@ -499,12 +649,10 @@ export default function tavilyWebExtension(pi: ExtensionAPI) {
 			openWorldHint: true,
 		},
 		parameters: ExtractParams,
+		outputSchema: ExtractOutputSchema,
 
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
-			const inputUrls: string[] = Array.isArray(params.urls)
-				? (params.urls as unknown[]).filter((url): url is string => typeof url === "string")
-				: [];
-			const urls: string[] = [...new Set(inputUrls.map((url) => url.trim()).filter(Boolean))];
+			const urls = [...new Set(params.urls.map((url) => url.trim()).filter(Boolean))];
 			const query = params.query?.trim();
 			const chunksPerSource = params.chunksPerSource;
 			const extractDepth = params.extractDepth ?? "basic";
@@ -543,7 +691,7 @@ export default function tavilyWebExtension(pi: ExtensionAPI) {
 			const response = await postTavily<{
 				results?: TavilyExtractResult[];
 				failed_results?: TavilyFailedExtractResult[];
-			}>("extract", body, apiKey, signal ?? ctx.signal);
+			}>("extract", body, apiKey, signal ?? ctx.signal, EXTRACT_TIMEOUT_MS);
 			const results = response.json.results ?? [];
 			const failedResults = response.json.failed_results ?? [];
 			const elapsedMs = Date.now() - started;
@@ -565,11 +713,8 @@ export default function tavilyWebExtension(pi: ExtensionAPI) {
 				});
 			}
 
-			const fullText = lines.join("\n");
-			const truncation = truncateHead(fullText, {
-				maxLines: DEFAULT_MAX_LINES,
-				maxBytes: DEFAULT_MAX_BYTES,
-			});
+			const finalized = await finalizeOutput(lines.join("\n"), "pi-extract-web-", response.warning);
+
 			const details: ExtractWebDetails = {
 				urls,
 				query,
@@ -579,64 +724,105 @@ export default function tavilyWebExtension(pi: ExtensionAPI) {
 				elapsedMs,
 				resultCount: results.length,
 				failedResults,
-				results,
+				results: results.map((item) => ({
+					url: item.url,
+					charCount: item.raw_content?.length ?? 0,
+				})),
+				truncation: finalized.truncation,
+				fullOutputPath: finalized.fullOutputPath,
 				insecureTlsFallbackUsed: response.insecureTlsFallbackUsed,
 				warning: response.warning,
 			};
 
-			let outputText = truncation.content;
-			if (truncation.truncated) {
-				const tempFile = await saveTruncatedOutput("pi-extract-web-", fullText);
-				details.truncation = truncation;
-				details.fullOutputPath = tempFile;
-				outputText += `\n\n[Output truncated: showing ${truncation.outputLines} of ${truncation.totalLines} lines`;
-				outputText += ` (${formatSize(truncation.outputBytes)} of ${formatSize(truncation.totalBytes)}).`;
-				outputText += ` Full output saved to: ${tempFile}]`;
-			}
+			const structuredContent: ExtractOutput = {
+				urls,
+				...(query ? { query } : {}),
+				extractDepth,
+				format,
+				elapsedMs,
+				results: results.map((item) => ({
+					...(item.url !== undefined ? { url: item.url } : {}),
+					...(item.raw_content !== undefined ? { content: item.raw_content } : {}),
+				})),
+				failedResults: failedResults.map((item) => ({
+					...(item.url !== undefined ? { url: item.url } : {}),
+					...(item.error !== undefined ? { error: item.error } : {}),
+				})),
+				truncated: Boolean(finalized.truncation?.truncated),
+				...(finalized.fullOutputPath ? { fullOutputPath: finalized.fullOutputPath } : {}),
+				...(response.warning ? { warning: response.warning } : {}),
+			};
 
 			return {
-				content: [{ type: "text", text: response.warning ? `${response.warning}\n\n${outputText}` : outputText }],
+				content: [{ type: "text", text: finalized.text }],
+				structuredContent,
 				details,
 			};
 		},
 
-		renderCall(args, theme) {
+		renderCall(args, theme, context) {
 			const urls = Array.isArray(args.urls) ? args.urls.filter((url): url is string => typeof url === "string") : [];
 			const query = typeof args.query === "string" ? args.query : undefined;
 			let text = theme.fg("toolTitle", theme.bold("extract_web "));
-			text += theme.fg("accent", `${urls.length} URL${urls.length === 1 ? "" : "s"}`);
+			if (urls.length === 1) {
+				text += theme.fg("accent", truncateToWidth(urls[0]!, 70, "…"));
+			} else {
+				text += theme.fg("accent", `${urls.length} URL${urls.length === 1 ? "" : "s"}`);
+			}
 			if (query) text += theme.fg("dim", ` — ${query}`);
-			return new Text(text, 0, 0);
+			return reuseText(context, text);
 		},
 
-		renderResult(result, { expanded, isPartial }, theme) {
-			if (isPartial) return new Text(theme.fg("warning", "Extracting..."), 0, 0);
+		renderResult(result, { expanded, isPartial }, theme, context) {
+			if (isPartial) return reuseText(context, theme.fg("warning", "Extracting..."));
 
 			const details = result.details as ExtractWebDetails | undefined;
 			if (!details) {
 				const text = result.content[0];
-				return new Text(text?.type === "text" ? text.text : "", 0, 0);
+				const raw = text?.type === "text" ? text.text : "";
+				return reuseText(context, context.isError ? theme.fg("error", raw) : raw);
 			}
 
+			const durationMs = context.durationMs ?? details.elapsedMs;
 			let header = theme.fg(
 				"success",
 				`${details.resultCount} page${details.resultCount === 1 ? "" : "s"} extracted`,
 			);
-			header += theme.fg("dim", ` in ${details.elapsedMs}ms`);
+			header += theme.fg("dim", ` in ${durationMs}ms`);
 			if (details.failedResults.length > 0) header += theme.fg("warning", ` (${details.failedResults.length} failed)`);
 			if (details.truncation?.truncated) header += theme.fg("warning", " (truncated)");
 			if (details.insecureTlsFallbackUsed) header += theme.fg("warning", " (TLS fallback)");
-			if (!expanded) return new Text(header, 0, 0);
 
-			const lines = [header, ""];
-			details.results.slice(0, 5).forEach((item, index) => {
-				lines.push(`${theme.fg("accent", `${index + 1}.`)} ${item.url || "(unknown URL)"}`);
-			});
+			const hasExpandable = details.results.length > 0 || details.failedResults.length > 0 || Boolean(details.fullOutputPath);
+			if (!expanded) {
+				if (hasExpandable) {
+					header += ` ${theme.fg("dim", `(${context.keyHint("app.tools.expand", "to expand")})`)}`;
+				}
+				return reuseText(context, header);
+			}
+
+			const lines = [header];
+			if (details.results.length > 0) {
+				lines.push("");
+				details.results.forEach((item, index) => {
+					const sizeHint = item.charCount > 0 ? theme.fg("dim", ` (${formatSize(item.charCount)})`) : "";
+					lines.push(`${theme.fg("accent", `${index + 1}.`)} ${item.url || "(unknown URL)"}${sizeHint}`);
+				});
+			}
+			if (details.failedResults.length > 0) {
+				lines.push("");
+				lines.push(theme.fg("warning", "Failed:"));
+				details.failedResults.forEach((item) => {
+					lines.push(
+						`${theme.fg("error", "✗")} ${item.url || "(unknown URL)"}${item.error ? theme.fg("dim", ` — ${item.error}`) : ""}`,
+					);
+				});
+			}
 			if (details.fullOutputPath) {
 				lines.push("");
 				lines.push(theme.fg("dim", `Full output: ${details.fullOutputPath}`));
 			}
-			return new Text(lines.join("\n"), 0, 0);
+			return reuseText(context, lines.join("\n"));
 		},
 	});
 }

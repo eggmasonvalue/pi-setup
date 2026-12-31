@@ -304,6 +304,10 @@ function extractAssistantText(message: AssistantMessage): string {
 	return parts.join("\n").trim();
 }
 
+function hasRecordedUsage(usage: AssistantMessage["usage"] | undefined): usage is AssistantMessage["usage"] {
+	return Boolean(usage && (usage.totalTokens > 0 || usage.cost.total > 0));
+}
+
 // ── Extension State & Entry ──────────────────────────────────────────────────────────────────────
 
 interface SessionNamingState {
@@ -420,11 +424,20 @@ export default function sessionNamerExtension(pi: ExtensionAPI) {
 			);
 
 			const response = await stream.result();
-			if (controller.signal.aborted || token !== runToken) {
-				return { ok: false, reason: "aborted" };
-			}
 			if (ctx.sessionManager.getSessionId() !== capturedSessionId) {
 				return { ok: false, reason: "session changed" };
+			}
+			if (hasRecordedUsage(response.usage)) {
+				pi.appendUsage({
+					kind: CUSTOM_ENTRY_TYPE,
+					provider: response.provider,
+					model: response.responseModel ?? response.model,
+					usage: response.usage,
+					note: options.stage,
+				});
+			}
+			if (controller.signal.aborted || token !== runToken) {
+				return { ok: false, reason: "aborted" };
 			}
 			if (!options.force && state.manualOverride) {
 				return { ok: false, reason: "manual name set" };
