@@ -26,7 +26,7 @@ Pi package containing the extensions, skills, and themes maintained in this repo
 
 | Skill | What it does | Docs / Notes |
 |---|---|---|
-| [`repo-atlas`](skills/repo-atlas/SKILL.md) | Progressive-disclosure discovery and querying across the user's GitHub repository constellation using live GitHub metadata (topics, descriptions, forks) via `gh` | Model-invocable |
+| [`repo-atlas`](skills/repo-atlas/SKILL.md) | Progressive-disclosure discovery, consumer tracing, and CI rollups across the user's GitHub repository constellation via a bundled local OID-cached `gh` CLI (`scripts/atlas.mjs`) | Model-invocable |
 | [`bootstrap-docs`](skills/bootstrap-docs/SKILL.md) | Bootstraps or migrates a repository to the standard agent-maintained docs layout (`AGENTS.md`, `context/`, `README.md`) | Manual invocation (`disable-model-invocation: true`) |
 
 ## Bootstrap a machine
